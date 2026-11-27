@@ -1,0 +1,1022 @@
+//! End-to-end tests driving the compiled `fw-release-protocol` binary.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{json, Value};
+
+use fw_release_protocol::common::sha256_file_hex;
+use fw_release_protocol::config::{save_config, FwConfig};
+use fw_release_protocol::packager::{
+    pack_store_package, pack_zip_dir, unpack_zip_safe, PackageForm,
+};
+
+const BIN: &str = env!("CARGO_BIN_EXE_fw-release-protocol");
+
+// ---------------------------------------------------------------------------
+// Process helpers
+// ---------------------------------------------------------------------------
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+fn run_cli(config: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .output()
+        .expect("运行 fw-release-protocol 失败")
+}
+
+fn stdout_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "命令意外失败（退出码 {:?}）\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        stdout_text(output),
+        stderr_text(output)
+    );
+}
+
+fn assert_exit_code(output: &Output, expected: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "退出码不符合预期\nstdout:\n{}\nstderr:\n{}",
+        stdout_text(output),
+        stderr_text(output)
+    );
+}
+
+fn parse_stdout_json(output: &Output) -> Value {
+    let stdout = stdout_text(output);
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("stdout 不是合法 JSON：{error}\n{stdout}"))
+}
+
+fn read_lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("读取 {} 失败：{error}", path.display()))
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn write_config(dir: &Path, release_bin: Option<&Path>, run_bin: Option<&Path>) -> PathBuf {
+    let path = dir.join("config.toml");
+    let config = FwConfig {
+        default_target: "fast-window".to_string(),
+        eucli_release_bin: release_bin.map(text),
+        eucli_run_bin: run_bin.map(text),
+    };
+    save_config(&path, &config).unwrap();
+    path
+}
+
+// ---------------------------------------------------------------------------
+// Mock CLI shims
+// ---------------------------------------------------------------------------
+
+/// Write a mock CLI that logs every argument, prints `stdout_lines` and exits
+/// with `exit_code`. Windows uses a `.cmd` batch shim, Unix an executable `.sh`.
+#[cfg(windows)]
+fn write_stdout_shim(
+    dir: &Path,
+    name: &str,
+    log: Option<&Path>,
+    stdout_lines: &[String],
+    exit_code: u8,
+) -> PathBuf {
+    let path = dir.join(format!("{name}.cmd"));
+    let mut lines: Vec<String> = vec!["@echo off".to_string()];
+    if let Some(log) = log {
+        lines.push(":collect".to_string());
+        lines.push("if \"%~1\"==\"\" goto collected".to_string());
+        lines.push(format!(">>\"{}\" echo %~1", log.display()));
+        lines.push("shift".to_string());
+        lines.push("goto collect".to_string());
+        lines.push(":collected".to_string());
+    }
+    for line in stdout_lines {
+        lines.push(format!("echo {line}"));
+    }
+    if exit_code != 0 {
+        lines.push(format!("exit /b {exit_code}"));
+    }
+    fs::write(&path, lines.join("\r\n") + "\r\n").unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn write_stdout_shim(
+    dir: &Path,
+    name: &str,
+    log: Option<&Path>,
+    stdout_lines: &[String],
+    exit_code: u8,
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join(format!("{name}.sh"));
+    let mut content = String::from("#!/bin/sh\n");
+    if let Some(log) = log {
+        content.push_str(&format!(
+            "for argument in \"$@\"; do printf '%s\\n' \"$argument\" >> \"{}\"; done\n",
+            log.display()
+        ));
+    }
+    for line in stdout_lines {
+        content.push_str(&format!("printf '%s\\n' '{line}'\n"));
+    }
+    if exit_code != 0 {
+        content.push_str(&format!("exit {exit_code}\n"));
+    }
+    fs::write(&path, content).unwrap();
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&path, permissions).unwrap();
+    path
+}
+
+/// Write a mock `eucli-release` that logs its arguments, snapshots the file
+/// passed to `--entry` while it is still alive, and prints `{"ok":true}`.
+///
+/// Returns `(shim, argument_log, entry_snapshot)`.
+#[cfg(windows)]
+fn write_release_shim(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let shim = dir.join("mock-eucli-release.cmd");
+    let log = dir.join("release.args");
+    let capture = dir.join("release-entry.json");
+    let content = format!(
+        "@echo off\r\nsetlocal\r\nset \"ENTRY=\"\r\n:collect\r\nif \"%~1\"==\"\" goto collected\r\n>>\"{log}\" echo %~1\r\nif \"%~1\"==\"--entry\" set \"ENTRY=%~2\"\r\nshift\r\ngoto collect\r\n:collected\r\nif defined ENTRY copy /y \"%ENTRY%\" \"{capture}\" >nul\r\necho {{\"ok\":true}}\r\n",
+        log = log.display(),
+        capture = capture.display(),
+    );
+    fs::write(&shim, content).unwrap();
+    (shim, log, capture)
+}
+
+#[cfg(unix)]
+fn write_release_shim(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shim = dir.join("mock-eucli-release.sh");
+    let log = dir.join("release.args");
+    let capture = dir.join("release-entry.json");
+    let content = format!(
+        "#!/bin/sh\nentry=\"\"\nprevious=\"\"\nfor argument in \"$@\"; do\n  printf '%s\\n' \"$argument\" >> \"{log}\"\n  if [ \"$previous\" = \"--entry\" ]; then entry=\"$argument\"; fi\n  previous=\"$argument\"\ndone\nif [ -n \"$entry\" ]; then cp \"$entry\" \"{capture}\"; fi\nprintf '%s\\n' '{{\"ok\":true}}'\n",
+        log = log.display(),
+        capture = capture.display(),
+    );
+    fs::write(&shim, content).unwrap();
+    let mut permissions = fs::metadata(&shim).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&shim, permissions).unwrap();
+    (shim, log, capture)
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+fn app_manifest() -> Value {
+    json!({
+        "type": "desktop-app",
+        "id": "ai-draw",
+        "name": "AI Draw",
+        "description": "画画",
+        "versionSource": "release.json",
+        "package": {
+            "windowsExecutable": "bin/ai-draw.exe",
+            "icon": "assets/icon.svg"
+        },
+        "commands": [{ "id": "open", "title": "打开" }]
+    })
+}
+
+/// Create `<root>/ai-draw` plus a raw build ZIP containing the Windows entry.
+struct AppFixture {
+    app_dir: PathBuf,
+    raw_zip: PathBuf,
+}
+
+fn create_app_fixture(root: &Path) -> AppFixture {
+    let app_dir = root.join("ai-draw");
+    let protocol_dir = app_dir.join(".fast-window-dev-protocol");
+    fs::create_dir_all(&protocol_dir).unwrap();
+    fs::create_dir_all(app_dir.join("assets")).unwrap();
+    fs::write(app_dir.join("release.json"), r#"{ "version": "0.1.9" }"#).unwrap();
+    fs::write(
+        app_dir.join("assets").join("icon.svg"),
+        br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#,
+    )
+    .unwrap();
+    fs::write(
+        protocol_dir.join("fw-app.json"),
+        serde_json::to_string_pretty(&app_manifest()).unwrap(),
+    )
+    .unwrap();
+
+    let raw_source = root.join("raw-source");
+    fs::create_dir_all(raw_source.join("bin")).unwrap();
+    fs::write(
+        raw_source.join("bin").join("ai-draw.exe"),
+        b"fake-windows-exe",
+    )
+    .unwrap();
+    fs::write(raw_source.join("index.html"), b"<html></html>").unwrap();
+    let artifacts = root.join("artifacts");
+    fs::create_dir_all(&artifacts).unwrap();
+    let raw_zip = artifacts.join("ai-draw-0.1.9.zip");
+    pack_zip_dir(&raw_source, &raw_zip).unwrap();
+
+    AppFixture { app_dir, raw_zip }
+}
+
+fn build_store_zip(fixture: &AppFixture, out_dir: &Path) -> PathBuf {
+    pack_store_package(
+        &fixture.app_dir,
+        &fixture.raw_zip,
+        PackageForm::Archive,
+        Some(out_dir),
+    )
+    .unwrap()
+    .path
+}
+
+/// A store package whose payload deliberately lacks the Windows executable.
+fn build_broken_store_zip(root: &Path, app_dir: &Path) -> PathBuf {
+    let source = root.join("broken-raw-source");
+    fs::create_dir_all(source.join("bin")).unwrap();
+    fs::write(source.join("index.html"), b"<html></html>").unwrap();
+    let raw_zip = root.join("broken-raw.zip");
+    pack_zip_dir(&source, &raw_zip).unwrap();
+    pack_store_package(
+        app_dir,
+        &raw_zip,
+        PackageForm::Archive,
+        Some(&root.join("broken-store")),
+    )
+    .unwrap()
+    .path
+}
+
+fn catalog_document(sha256: &str) -> Value {
+    json!({
+        "catalogVersion": 2,
+        "apps": [{
+            "type": "desktop-app",
+            "id": "ai-draw",
+            "name": "AI Draw",
+            "description": "画画",
+            "version": "0.1.9",
+            "icon": { "type": "data", "dataUrl": "data:image/svg+xml;base64,AA==" },
+            "platforms": {
+                "windows": {
+                    "downloadUrl": "https://example.com/ai-draw-0.1.9.zip",
+                    "sha256": sha256,
+                    "sizeBytes": 123
+                }
+            },
+            "commands": []
+        }],
+        "plugins": []
+    })
+}
+
+/// Create a Node/Tauri application whose frontend package installs `installed`.
+fn create_dependency_app(
+    root: &Path,
+    name: &str,
+    declared_range: &str,
+    installed: &str,
+    crate_version: &str,
+) -> PathBuf {
+    let app_dir = root.join("apps").join(name);
+    fs::create_dir_all(app_dir.join("src-tauri")).unwrap();
+    fs::write(
+        app_dir.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": name,
+            "dependencies": { "@tauri-apps/api": declared_range }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src-tauri").join("Cargo.lock"),
+        format!("[[package]]\nname = \"tauri\"\nversion = \"{crate_version}\"\n"),
+    )
+    .unwrap();
+    let installed_dir = app_dir.join("node_modules").join("@tauri-apps").join("api");
+    fs::create_dir_all(&installed_dir).unwrap();
+    fs::write(
+        installed_dir.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "@tauri-apps/api",
+            "version": installed
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    app_dir
+}
+
+// ---------------------------------------------------------------------------
+// config
+// ---------------------------------------------------------------------------
+
+#[test]
+fn portable_config_is_created_next_to_the_copied_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let copied = dir.path().join(Path::new(BIN).file_name().unwrap());
+    fs::copy(BIN, &copied).unwrap();
+
+    let set = Command::new(&copied)
+        .args([
+            "config",
+            "set",
+            "--default-target",
+            "staging",
+            "--eucli-release-bin",
+            "release-shim",
+            "--eucli-run-bin",
+            "run-shim",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&set);
+
+    let config_path = dir.path().join("config.toml");
+    assert!(
+        config_path.is_file(),
+        "config.toml 应创建在可执行文件同目录"
+    );
+    let expected_config_path = text(&config_path);
+
+    let show = Command::new(&copied)
+        .args(["config", "show", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&show);
+    let shown = parse_stdout_json(&show);
+    assert_eq!(
+        shown["configPath"].as_str(),
+        Some(expected_config_path.as_str())
+    );
+    assert_eq!(shown["config"]["default_target"], json!("staging"));
+    assert_eq!(shown["config"]["eucli_release_bin"], json!("release-shim"));
+    assert_eq!(shown["config"]["eucli_run_bin"], json!("run-shim"));
+
+    // An empty value clears an optional bin override; other fields survive.
+    let clear = Command::new(&copied)
+        .args(["config", "set", "--eucli-run-bin", ""])
+        .output()
+        .unwrap();
+    assert_success(&clear);
+    let show = Command::new(&copied)
+        .args(["config", "show", "--json"])
+        .output()
+        .unwrap();
+    assert_success(&show);
+    let shown = parse_stdout_json(&show);
+    assert_eq!(shown["config"]["eucli_run_bin"], Value::Null);
+    assert_eq!(shown["config"]["default_target"], json!("staging"));
+    assert_eq!(shown["config"]["eucli_release_bin"], json!("release-shim"));
+}
+
+// ---------------------------------------------------------------------------
+// pack / verify
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pack_produces_archive_and_exploded_store_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir.path().join("cfg"), None, None);
+    let fixture = create_app_fixture(dir.path());
+    let app_dir = text(&fixture.app_dir);
+    let raw_zip = text(&fixture.raw_zip);
+
+    let archive_out = dir.path().join("packed");
+    let archive_out_text = text(&archive_out);
+    let archive = run_cli(
+        &config,
+        &[
+            "pack",
+            "--app-dir",
+            &app_dir,
+            "--input",
+            &raw_zip,
+            "--out-dir",
+            &archive_out_text,
+            "--json",
+        ],
+    );
+    assert_success(&archive);
+    let packed = parse_stdout_json(&archive);
+    assert_eq!(packed["name"], json!("ai-draw-0.1.9.zip"));
+    let store_zip = PathBuf::from(packed["path"].as_str().unwrap());
+    assert!(store_zip.is_file());
+    assert_eq!(
+        store_zip.file_name().unwrap().to_string_lossy(),
+        "ai-draw-0.1.9.zip"
+    );
+    let sha256 = packed["sha256"].as_str().unwrap().to_string();
+    assert_eq!(sha256.len(), 64);
+    assert_eq!(
+        packed["sizeBytes"].as_u64().unwrap(),
+        fs::metadata(&store_zip).unwrap().len()
+    );
+
+    let verify = run_cli(
+        &config,
+        &[
+            "verify",
+            "--app-dir",
+            &app_dir,
+            "--zip",
+            &text(&store_zip),
+            "--json",
+        ],
+    );
+    assert_success(&verify);
+    let verified = parse_stdout_json(&verify);
+    assert_eq!(verified["appId"], json!("ai-draw"));
+    assert_eq!(verified["version"], json!("0.1.9"));
+    assert_eq!(verified["artifact"]["sha256"], json!(sha256));
+    let checks: Vec<&str> = verified["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|check| check["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        checks,
+        vec![
+            "packaged-manifest",
+            "icon",
+            "windows-executable",
+            "no-reserved-data-dir"
+        ]
+    );
+    assert!(verified["catalog"].is_null());
+
+    let unpacked = dir.path().join("unpacked");
+    unpack_zip_safe(&store_zip, &unpacked).unwrap();
+    let store_manifest: Value =
+        serde_json::from_str(&fs::read_to_string(unpacked.join("fw-app.json")).unwrap()).unwrap();
+    assert_eq!(store_manifest["version"], json!("0.1.9"));
+    assert_eq!(store_manifest["package"]["icon"], json!("assets/icon.svg"));
+    assert_eq!(
+        store_manifest["package"]["windowsExecutable"],
+        json!("bin/ai-draw.exe")
+    );
+    assert!(unpacked.join("assets").join("icon.svg").is_file());
+    assert!(unpacked.join("bin").join("ai-draw.exe").is_file());
+
+    let exploded_dir = dir.path().join("exploded");
+    let exploded = run_cli(
+        &config,
+        &[
+            "pack",
+            "--app-dir",
+            &app_dir,
+            "--input",
+            &raw_zip,
+            "--form",
+            "exploded",
+            "--out-dir",
+            &text(&exploded_dir),
+            "--json",
+        ],
+    );
+    assert_success(&exploded);
+    let exploded_json = parse_stdout_json(&exploded);
+    assert_eq!(exploded_json["path"], json!(text(&exploded_dir)));
+    assert!(exploded_json["sha256"].is_null());
+    assert!(exploded_json["sizeBytes"].is_null());
+    assert!(exploded_dir.join("assets").join("icon.svg").is_file());
+    assert!(exploded_dir.join("bin").join("ai-draw.exe").is_file());
+    assert!(exploded_dir.join("fw-app.json").is_file());
+}
+
+#[test]
+fn verify_rejects_tampered_packages_and_compares_local_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir.path().join("cfg"), None, None);
+    let fixture = create_app_fixture(dir.path());
+    let app_dir = text(&fixture.app_dir);
+    let store_zip = build_store_zip(&fixture, &dir.path().join("store"));
+    let store_zip_text = text(&store_zip);
+    let sha256 = sha256_file_hex(&store_zip).unwrap();
+
+    let tampered_root = dir.path().join("tampered");
+    unpack_zip_safe(&store_zip, &tampered_root).unwrap();
+    let tampered_manifest_path = tampered_root.join("fw-app.json");
+    let mut tampered_manifest: Value =
+        serde_json::from_str(&fs::read_to_string(&tampered_manifest_path).unwrap()).unwrap();
+    tampered_manifest["version"] = json!("9.9.9");
+    fs::write(
+        &tampered_manifest_path,
+        serde_json::to_string_pretty(&tampered_manifest).unwrap(),
+    )
+    .unwrap();
+    let tampered_zip = dir.path().join("tampered.zip");
+    pack_zip_dir(&tampered_root, &tampered_zip).unwrap();
+    let tampered = run_cli(
+        &config,
+        &[
+            "verify",
+            "--app-dir",
+            &app_dir,
+            "--zip",
+            &text(&tampered_zip),
+            "--json",
+        ],
+    );
+    assert_exit_code(&tampered, 1);
+    assert!(
+        stderr_text(&tampered).contains("包内版本"),
+        "{}",
+        stderr_text(&tampered)
+    );
+
+    let catalog_path = dir.path().join("catalog.json");
+    fs::write(
+        &catalog_path,
+        serde_json::to_string_pretty(&catalog_document(&sha256)).unwrap(),
+    )
+    .unwrap();
+    let matched = run_cli(
+        &config,
+        &[
+            "verify",
+            "--app-dir",
+            &app_dir,
+            "--zip",
+            &store_zip_text,
+            "--catalog",
+            &text(&catalog_path),
+            "--json",
+        ],
+    );
+    assert_success(&matched);
+    let matched_json = parse_stdout_json(&matched);
+    let checks: Vec<&str> = matched_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|check| check["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(checks.last().copied(), Some("catalog-entry"));
+    assert_eq!(matched_json["catalog"]["id"], json!("ai-draw"));
+    assert_eq!(matched_json["catalog"]["version"], json!("0.1.9"));
+    assert_eq!(matched_json["catalog"]["sha256"], json!(sha256));
+
+    let mismatch_path = dir.path().join("catalog-mismatch.json");
+    fs::write(
+        &mismatch_path,
+        serde_json::to_string_pretty(&catalog_document(&"0".repeat(64))).unwrap(),
+    )
+    .unwrap();
+    let mismatch = run_cli(
+        &config,
+        &[
+            "verify",
+            "--app-dir",
+            &app_dir,
+            "--zip",
+            &store_zip_text,
+            "--catalog",
+            &text(&mismatch_path),
+            "--json",
+        ],
+    );
+    assert_exit_code(&mismatch, 1);
+    assert!(
+        stderr_text(&mismatch).contains("目录条目 sha256"),
+        "{}",
+        stderr_text(&mismatch)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// check-deps
+// ---------------------------------------------------------------------------
+
+#[test]
+fn check_deps_single_app_reports_status_and_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir.path().join("cfg"), None, None);
+
+    let ok_app = create_dependency_app(dir.path(), "ok-app", "~2.11.0", "2.11.1", "2.11.1");
+    let ok = run_cli(
+        &config,
+        &["check-deps", "--app-dir", &text(&ok_app), "--json"],
+    );
+    assert_success(&ok);
+    let reports = parse_stdout_json(&ok);
+    assert_eq!(reports.as_array().unwrap().len(), 1);
+    assert_eq!(reports[0]["appName"], json!("ok-app"));
+    assert_eq!(reports[0]["status"], json!("ok"));
+    assert_eq!(reports[0]["detail"], json!(""));
+    assert_eq!(
+        reports[0]["entries"][0]["packageName"],
+        json!("@tauri-apps/api")
+    );
+
+    let loose_app = create_dependency_app(dir.path(), "loose-app", "^2.11.0", "2.11.1", "2.11.1");
+    let loose = run_cli(
+        &config,
+        &["check-deps", "--app-dir", &text(&loose_app), "--json"],
+    );
+    assert_success(&loose);
+    let reports = parse_stdout_json(&loose);
+    assert_eq!(reports[0]["status"], json!("loose"));
+    assert_eq!(reports[0]["entries"][0]["status"], json!("loose"));
+
+    let drift_app = create_dependency_app(dir.path(), "drift-app", "~2.11.0", "2.12.9", "2.11.1");
+    let drift = run_cli(
+        &config,
+        &["check-deps", "--app-dir", &text(&drift_app), "--json"],
+    );
+    assert_exit_code(&drift, 1);
+    let reports = parse_stdout_json(&drift);
+    assert_eq!(reports[0]["status"], json!("failing"));
+    assert_eq!(reports[0]["entries"][0]["status"], json!("drift"));
+    assert_eq!(reports[0]["entries"][0]["suggestedRange"], json!("~2.11.0"));
+
+    let human = run_cli(&config, &["check-deps", "--app-dir", &text(&drift_app)]);
+    assert_exit_code(&human, 1);
+    assert!(stdout_text(&human).contains("[失败]"));
+    assert!(stdout_text(&human).contains("drift-app"));
+}
+
+#[test]
+fn check_deps_reads_v1_and_legacy_registries() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir.path().join("cfg"), None, None);
+    let ok_app = create_dependency_app(dir.path(), "ok-app", "~2.11.0", "2.11.1", "2.11.1");
+    let drift_app = create_dependency_app(dir.path(), "drift-app", "~2.11.0", "2.12.9", "2.11.1");
+    let ghost_app = dir.path().join("ghost-app");
+
+    let v1_registry = dir.path().join("registry.json");
+    fs::write(
+        &v1_registry,
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "repos": {
+                "ok-app": { "path": text(&ok_app) },
+                "drift-app": { "path": text(&drift_app) },
+                "ghost-app": { "path": text(&ghost_app) }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let scanned = run_cli(
+        &config,
+        &["check-deps", "--registry", &text(&v1_registry), "--json"],
+    );
+    assert_exit_code(&scanned, 1);
+    let reports = parse_stdout_json(&scanned);
+    let rows: Vec<(&str, &str)> = reports
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|report| {
+            (
+                report["appName"].as_str().unwrap(),
+                report["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("drift-app", "failing"),
+            ("ghost-app", "unavailable"),
+            ("ok-app", "ok")
+        ]
+    );
+    assert!(reports[1]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("应用目录不存在"));
+
+    let legacy_registry = dir.path().join("app-registry.json");
+    fs::write(
+        &legacy_registry,
+        serde_json::to_string_pretty(&json!({
+            "apps": { "ok-app": text(&ok_app) }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let scanned = run_cli(
+        &config,
+        &[
+            "check-deps",
+            "--registry",
+            &text(&legacy_registry),
+            "--json",
+        ],
+    );
+    assert_success(&scanned);
+    let reports = parse_stdout_json(&scanned);
+    assert_eq!(reports[0]["appName"], json!("ok-app"));
+    assert_eq!(reports[0]["status"], json!("ok"));
+}
+
+#[test]
+fn check_deps_scans_registered_apps_through_eucli_run_shim() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok_app = create_dependency_app(dir.path(), "ok-app", "~2.11.0", "2.11.1", "2.11.1");
+    let missing_app = dir.path().join("missing-app");
+
+    let mixed_payload = json!([
+        { "id": "ok-app", "path": text(&ok_app), "ok": true },
+        { "id": "missing-app", "path": text(&missing_app), "ok": false, "error": "应用目录不存在" }
+    ]);
+    let mixed_shim = write_stdout_shim(
+        dir.path(),
+        "mock-eucli-run-mixed",
+        None,
+        &[mixed_payload.to_string()],
+        0,
+    );
+    let mixed_config = write_config(&dir.path().join("cfg-mixed"), None, Some(&mixed_shim));
+    let mixed = run_cli(&mixed_config, &["check-deps", "--json"]);
+    assert_exit_code(&mixed, 1);
+    let reports = parse_stdout_json(&mixed);
+    let rows: Vec<(&str, &str)> = reports
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|report| {
+            (
+                report["appName"].as_str().unwrap(),
+                report["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(rows, vec![("missing-app", "unavailable"), ("ok-app", "ok")]);
+    assert_eq!(reports[0]["detail"], json!("应用目录不存在"));
+
+    let healthy_payload = json!([
+        { "id": "ok-app", "path": text(&ok_app), "ok": true }
+    ]);
+    let healthy_shim = write_stdout_shim(
+        dir.path(),
+        "mock-eucli-run-healthy",
+        None,
+        &[healthy_payload.to_string()],
+        0,
+    );
+    let healthy_config = write_config(&dir.path().join("cfg-healthy"), None, Some(&healthy_shim));
+    let healthy = run_cli(&healthy_config, &["check-deps", "--json"]);
+    assert_success(&healthy);
+    let reports = parse_stdout_json(&healthy);
+    assert_eq!(reports[0]["status"], json!("ok"));
+}
+
+// ---------------------------------------------------------------------------
+// publish / unpublish
+// ---------------------------------------------------------------------------
+
+#[test]
+fn publish_verifies_offline_before_calling_eucli_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let (release_shim, release_args, entry_snapshot) = write_release_shim(dir.path());
+    let config = write_config(&dir.path().join("cfg"), Some(&release_shim), None);
+    let broken_zip = build_broken_store_zip(dir.path(), &fixture.app_dir);
+
+    let output = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app-dir",
+            &text(&fixture.app_dir),
+            "--zip",
+            &text(&broken_zip),
+            "--json",
+        ],
+    );
+    assert_exit_code(&output, 1);
+    assert!(
+        stderr_text(&output).contains("缺少入口程序"),
+        "{}",
+        stderr_text(&output)
+    );
+    assert!(
+        !release_args.exists(),
+        "离线校验失败时不得调用 eucli-release"
+    );
+    assert!(!entry_snapshot.exists());
+}
+
+#[test]
+fn publish_dry_run_forwards_exact_arguments_and_catalog_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let store_zip = build_store_zip(&fixture, &dir.path().join("store"));
+    let (release_shim, release_args, entry_snapshot) = write_release_shim(dir.path());
+    let run_log = dir.path().join("run.args");
+    let run_shim = write_stdout_shim(
+        dir.path(),
+        "mock-eucli-run-path",
+        Some(&run_log),
+        &[text(&fixture.app_dir)],
+        0,
+    );
+    let config = write_config(
+        &dir.path().join("cfg"),
+        Some(&release_shim),
+        Some(&run_shim),
+    );
+
+    let output = run_cli(
+        &config,
+        &[
+            "--target",
+            "beta",
+            "publish",
+            "--app",
+            "ai-draw",
+            "--zip",
+            &text(&store_zip),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(parse_stdout_json(&output), json!({ "ok": true }));
+
+    assert_eq!(read_lines(&run_log), strings(&["path", "ai-draw"]));
+
+    let forwarded = read_lines(&release_args);
+    assert_eq!(forwarded.len(), 13, "{forwarded:?}");
+    let head: Vec<&str> = forwarded[..8].iter().map(String::as_str).collect();
+    assert_eq!(
+        head,
+        vec![
+            "--target",
+            "beta",
+            "publish",
+            "--id",
+            "ai-draw",
+            "--version",
+            "0.1.9",
+            "--asset"
+        ]
+    );
+    assert_eq!(forwarded[8], text(&store_zip));
+    assert_eq!(forwarded[9], "--entry");
+    assert!(!forwarded[10].is_empty());
+    let tail: Vec<&str> = forwarded[11..].iter().map(String::as_str).collect();
+    assert_eq!(tail, vec!["--dry-run", "--json"]);
+    assert!(!forwarded.iter().any(|argument| argument == "--force"));
+
+    let entry: Value = serde_json::from_str(&fs::read_to_string(&entry_snapshot).unwrap()).unwrap();
+    assert_eq!(entry["type"], json!("desktop-app"));
+    assert_eq!(entry["id"], json!("ai-draw"));
+    assert_eq!(entry["name"], json!("AI Draw"));
+    assert_eq!(entry["description"], json!("画画"));
+    assert_eq!(entry["version"], json!("0.1.9"));
+    assert_eq!(entry["icon"]["type"], json!("data"));
+    assert!(entry["icon"]["dataUrl"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/svg+xml;base64,"));
+    assert_eq!(
+        entry["platforms"]["windows"]["downloadUrl"],
+        json!("{{downloadUrl}}")
+    );
+    assert_eq!(entry["platforms"]["windows"]["sha256"], json!("{{sha256}}"));
+    assert_eq!(
+        entry["platforms"]["windows"]["sizeBytes"],
+        json!("{{sizeBytes}}")
+    );
+    assert_eq!(
+        entry["commands"],
+        json!([{ "id": "open", "title": "打开" }])
+    );
+}
+
+#[test]
+fn publish_without_zip_uses_latest_dist_artifact_and_forwards_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path());
+    let config = write_config(&dir.path().join("cfg"), Some(&release_shim), None);
+
+    let packed = run_cli(
+        &config,
+        &[
+            "pack",
+            "--app-dir",
+            &text(&fixture.app_dir),
+            "--input",
+            &text(&fixture.raw_zip),
+            "--json",
+        ],
+    );
+    assert_success(&packed);
+    let dist_zip = PathBuf::from(parse_stdout_json(&packed)["path"].as_str().unwrap());
+    let protocol_dist = fixture
+        .app_dir
+        .join(".fast-window-dev-protocol")
+        .join("dist");
+    assert_eq!(dist_zip.parent().unwrap(), protocol_dist);
+
+    let output = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app-dir",
+            &text(&fixture.app_dir),
+            "--force",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+
+    let forwarded = read_lines(&release_args);
+    assert_eq!(forwarded[0], "--target");
+    assert_eq!(forwarded[1], "fast-window");
+    assert_eq!(forwarded[7], "--asset");
+    assert_eq!(forwarded[8], text(&dist_zip));
+    let tail: Vec<&str> = forwarded[11..].iter().map(String::as_str).collect();
+    assert_eq!(tail, vec!["--force", "--json"]);
+    assert!(!forwarded.iter().any(|argument| argument == "--dry-run"));
+}
+
+#[test]
+fn unpublish_resolves_manifest_id_and_forwards_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path());
+    let run_log = dir.path().join("run.args");
+    let run_shim = write_stdout_shim(
+        dir.path(),
+        "mock-eucli-run-path",
+        Some(&run_log),
+        &[text(&fixture.app_dir)],
+        0,
+    );
+    let config = write_config(
+        &dir.path().join("cfg"),
+        Some(&release_shim),
+        Some(&run_shim),
+    );
+    let expected = strings(&[
+        "--target",
+        "fast-window",
+        "unpublish",
+        "--id",
+        "ai-draw",
+        "--dry-run",
+        "--json",
+    ]);
+
+    let by_app = run_cli(
+        &config,
+        &["unpublish", "--app", "ai-draw", "--dry-run", "--json"],
+    );
+    assert_success(&by_app);
+    assert_eq!(parse_stdout_json(&by_app), json!({ "ok": true }));
+    assert_eq!(read_lines(&run_log), strings(&["path", "ai-draw"]));
+    assert_eq!(read_lines(&release_args), expected);
+
+    fs::remove_file(&release_args).unwrap();
+    fs::remove_file(&run_log).unwrap();
+    let by_id = run_cli(
+        &config,
+        &["unpublish", "--id", "ai-draw", "--dry-run", "--json"],
+    );
+    assert_success(&by_id);
+    assert_eq!(read_lines(&release_args), expected);
+    assert!(!run_log.exists(), "直接指定 --id 时不应调用 eucli-run");
+
+    fs::remove_file(&release_args).unwrap();
+    let invalid = run_cli(&config, &["unpublish", "--id", "bad/id", "--json"]);
+    assert_exit_code(&invalid, 1);
+    assert!(stderr_text(&invalid).contains("应用 id 不合法"));
+    assert!(!release_args.exists());
+}
