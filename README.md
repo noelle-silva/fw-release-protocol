@@ -83,18 +83,34 @@ fw-release-protocol verify (--app-dir <DIR> | --app <ID>) \
 
 ```text
 fw-release-protocol publish (--app-dir <DIR> | --app <ID>) [--zip <ZIP>] \
-    [--force] [--dry-run] [--json]
+    [--build [--build-action <ACTION>]] [--force] [--dry-run] [--json]
 ```
+
+| 选项 | 含义 |
+| --- | --- |
+| `--zip <ZIP>` | 显式指定待发布商店包；省略时取协议目录产出区最新成品。与 `--build` 互斥。 |
+| `--build` | 发布前先调用 `eucli-run run <ID> <ACTION> --json` 执行应用打包动作，拿到原始 ZIP 后自动 `pack` 成商店包再走后续流程。 |
+| `--build-action <ACTION>` | 配合 `--build` 使用的 `eucli-run` 动作名，默认 `package`。 |
+| `--force` / `--dry-run` | 覆盖已存在发布 / 只预演不写远程。 |
 
 发布流程**先本地、后远程**：
 
 1. 解析应用目录（`--app` 走 `eucli-run path`）。
 2. 读协议目录清单、版本（`versionSource`）与图标。
-3. 定位成品（`--zip`，否则产出区最新）。
+3. 定位成品：`--zip` 直接使用；`--build` 则先执行打包动作；否则取产出区最新。
 4. **先执行离线 `verify_store_package`**；失败即中止，绝不调用 `eucli-release`。
 5. 构造 FastWindow v2 目录条目（保留 `{{downloadUrl}}` / `{{sha256}}` / `{{sizeBytes}}` 占位符）写入临时文件。
 6. 调用 `eucli-release publish --target <T> --id <ID> --version <V> --asset <ZIP> --entry <JSON> [--force] [--dry-run] --json`。
 7. 输出远程返回的 JSON（`--json`）或人类可读摘要。
+
+`--build` 一条龙（构建日志实时透传到 stderr）：
+
+```text
+fw-release-protocol publish --app ai-draw --build --dry-run   # 先预演
+fw-release-protocol publish --app ai-draw --build             # 构建 → 封装 → 校验 → 发布
+```
+
+使用 `--build` 时，`eucli-run` 的仓库 id 取 `--app`；若用 `--app-dir` 寻址，则回退为清单里的 `id`。打包动作写出的原始 ZIP 路径从回执 `data.artifact.path` 读取（相对路径按应用目录解析），随后交给 `pack` 封装为 `<协议目录>/dist` 下的商店包。
 
 ### `unpublish`
 
@@ -140,6 +156,9 @@ fw-release-protocol publish --app ai-draw --dry-run
 
 # 6. 真正发布：本地校验通过后，交给 eucli-release 上传资产并写回目录
 fw-release-protocol publish --app ai-draw
+
+# 6b. 或者一条龙：--build 让 eucli-run 先执行打包动作，再封装、校验、发布
+fw-release-protocol publish --app ai-draw --build
 
 # 7. 需要下架时
 fw-release-protocol unpublish --app ai-draw --dry-run

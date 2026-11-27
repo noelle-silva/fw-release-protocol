@@ -190,6 +190,130 @@ fn write_release_shim(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (shim, log, capture)
 }
 
+/// Write a mock `eucli-run` that answers both delegated call shapes:
+///
+/// * `path <id>` prints `app_dir`;
+/// * `run <id> <action> --json` copies `template_zip` to `artifact_path`
+///   (simulating a build writing its output now) and prints a success receipt.
+///
+/// Every argument is logged, one per line, to `<dir>/build-run.args`.
+#[cfg(windows)]
+fn write_build_run_shim(
+    dir: &Path,
+    app_dir: &Path,
+    template_zip: &Path,
+    artifact_path: &Path,
+) -> (PathBuf, PathBuf) {
+    let shim = dir.join("mock-eucli-run-build.cmd");
+    let log = dir.join("build-run.args");
+    let artifact_dir = artifact_path.parent().unwrap();
+    let receipt = receipt_json(artifact_path);
+    let content = format!(
+        concat!(
+            "@echo off\r\n",
+            "setlocal\r\n",
+            "set \"MODE=\"\r\n",
+            ":loop\r\n",
+            "if \"%~1\"==\"\" goto dispatch\r\n",
+            ">>\"{log}\" echo %~1\r\n",
+            "if \"%MODE%\"==\"\" if \"%~1\"==\"path\" set \"MODE=path\"\r\n",
+            "if \"%MODE%\"==\"\" if \"%~1\"==\"run\" set \"MODE=run\"\r\n",
+            "shift\r\n",
+            "goto loop\r\n",
+            ":dispatch\r\n",
+            "if \"%MODE%\"==\"path\" goto do_path\r\n",
+            "if \"%MODE%\"==\"run\" goto do_run\r\n",
+            "exit /b 1\r\n",
+            ":do_path\r\n",
+            "echo {app_dir}\r\n",
+            "exit /b 0\r\n",
+            ":do_run\r\n",
+            "if not exist \"{artifact_dir}\" mkdir \"{artifact_dir}\"\r\n",
+            "copy /y \"{template}\" \"{artifact}\" >nul\r\n",
+            "echo {receipt}\r\n",
+            "exit /b 0\r\n",
+        ),
+        log = log.display(),
+        app_dir = app_dir.display(),
+        artifact_dir = artifact_dir.display(),
+        template = template_zip.display(),
+        artifact = artifact_path.display(),
+        receipt = receipt,
+    );
+    fs::write(&shim, content).unwrap();
+    (shim, log)
+}
+
+#[cfg(unix)]
+fn write_build_run_shim(
+    dir: &Path,
+    app_dir: &Path,
+    template_zip: &Path,
+    artifact_path: &Path,
+) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shim = dir.join("mock-eucli-run-build.sh");
+    let log = dir.join("build-run.args");
+    let artifact_dir = artifact_path.parent().unwrap();
+    let receipt = receipt_json(artifact_path);
+    let content = format!(
+        concat!(
+            "#!/bin/sh\n",
+            "mode=\"\"\n",
+            "for argument in \"$@\"; do\n",
+            "  printf '%s\\n' \"$argument\" >> \"{log}\"\n",
+            "done\n",
+            "for argument in \"$@\"; do\n",
+            "  case \"$argument\" in\n",
+            "    path) [ -z \"$mode\" ] && mode=path ;;\n",
+            "    run) [ -z \"$mode\" ] && mode=run ;;\n",
+            "  esac\n",
+            "done\n",
+            "case \"$mode\" in\n",
+            "  path) printf '%s\\n' '{app_dir}' ;;\n",
+            "  run)\n",
+            "    mkdir -p '{artifact_dir}'\n",
+            "    cp '{template}' '{artifact}'\n",
+            "    printf '%s\\n' '{receipt}'\n",
+            "    ;;\n",
+            "  *) exit 1 ;;\n",
+            "esac\n",
+        ),
+        log = log.display(),
+        app_dir = app_dir.display(),
+        artifact_dir = artifact_dir.display(),
+        template = template_zip.display(),
+        artifact = artifact_path.display(),
+        receipt = receipt,
+    );
+    fs::write(&shim, content).unwrap();
+    let mut permissions = fs::metadata(&shim).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&shim, permissions).unwrap();
+    (shim, log)
+}
+
+/// A standard `eucli-run run --json` success receipt naming `artifact_path`.
+fn receipt_json(artifact_path: &Path) -> String {
+    // Forward slashes keep the JSON free of escapes on every platform; both
+    // Windows and Unix accept them in paths.
+    let artifact = text(artifact_path).replace('\\', "/");
+    json!({
+        "contractVersion": 1,
+        "repo": "ai-draw",
+        "action": "package",
+        "status": "succeeded",
+        "exitCode": 0,
+        "error": "",
+        "data": {
+            "result": { "zipName": "ai-draw-0.1.9.zip" },
+            "artifact": { "path": artifact }
+        }
+    })
+    .to_string()
+}
+
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
@@ -965,6 +1089,100 @@ fn publish_without_zip_uses_latest_dist_artifact_and_forwards_force() {
     let tail: Vec<&str> = forwarded[11..].iter().map(String::as_str).collect();
     assert_eq!(tail, vec!["--force", "--json"]);
     assert!(!forwarded.iter().any(|argument| argument == "--dry-run"));
+}
+
+#[test]
+fn publish_with_build_runs_eucli_run_packs_verifies_and_publishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    // The action writes a fresh raw ZIP outside the protocol `dist` directory,
+    // so a store package there can only come from the `--build` chain.
+    let build_artifact = dir.path().join("build-out").join("ai-draw-0.1.9.zip");
+    let (run_shim, run_log) = write_build_run_shim(
+        dir.path(),
+        &fixture.app_dir,
+        &fixture.raw_zip,
+        &build_artifact,
+    );
+    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path());
+    let config = write_config(
+        &dir.path().join("cfg"),
+        Some(&release_shim),
+        Some(&run_shim),
+    );
+
+    let output = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app",
+            "ai-draw",
+            "--build",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(parse_stdout_json(&output), json!({ "ok": true }));
+
+    assert_eq!(
+        read_lines(&run_log),
+        strings(&["path", "ai-draw", "run", "ai-draw", "package", "--json"])
+    );
+
+    let dist_zip = fixture
+        .app_dir
+        .join(".fast-window-dev-protocol")
+        .join("dist")
+        .join("ai-draw-0.1.9.zip");
+    assert!(dist_zip.is_file(), "--build 应把商店包写入协议产出区");
+    let sha256 = sha256_file_hex(&dist_zip).unwrap();
+
+    let forwarded = read_lines(&release_args);
+    assert_eq!(forwarded[7], "--asset");
+    assert_eq!(forwarded[8], text(&dist_zip));
+    let tail: Vec<&str> = forwarded[11..].iter().map(String::as_str).collect();
+    assert_eq!(tail, vec!["--dry-run", "--json"]);
+    assert!(!forwarded.iter().any(|argument| argument == "--force"));
+
+    // The published package is the store package built from the build output,
+    // not the raw ZIP the action produced.
+    let inspect = tempfile::tempdir().unwrap();
+    unpack_zip_safe(&dist_zip, inspect.path()).unwrap();
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(inspect.path().join("fw-app.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["id"], json!("ai-draw"));
+    assert_eq!(manifest["version"], json!("0.1.9"));
+    assert!(inspect.path().join("bin").join("ai-draw.exe").is_file());
+    assert!(inspect.path().join("assets").join("icon.svg").is_file());
+    assert_eq!(sha256.len(), 64);
+}
+
+#[test]
+fn publish_rejects_build_combined_with_zip() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let config = write_config(&dir.path().join("cfg"), None, None);
+
+    let output = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app-dir",
+            &text(&fixture.app_dir),
+            "--zip",
+            &text(&fixture.raw_zip),
+            "--build",
+            "--json",
+        ],
+    );
+    assert_exit_code(&output, 2);
+    assert!(
+        stderr_text(&output).contains("--zip"),
+        "{}",
+        stderr_text(&output)
+    );
 }
 
 #[test]

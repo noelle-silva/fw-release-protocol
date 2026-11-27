@@ -22,7 +22,7 @@ use crate::error::{FwReleaseError, Result};
 use crate::manifest;
 use crate::packager::{self, PackageForm};
 use crate::runner::{
-    CliEucliReleaseClient, CliEucliRunClient, EucliReleaseClient, EucliRunClient,
+    self, CliEucliReleaseClient, CliEucliRunClient, EucliReleaseClient, EucliRunClient,
     ReleasePublishRequest, ReleaseUnpublishRequest,
 };
 use crate::verify;
@@ -181,6 +181,16 @@ struct PublishArgs {
     /// 待发布商店包（默认取协议目录产出区最新成品）
     #[arg(long, value_name = "ZIP")]
     zip: Option<PathBuf>,
+    /// 发布前先调用 eucli-run 执行打包动作并封装商店包（与 --zip 互斥）
+    #[arg(long, conflicts_with = "zip")]
+    build: bool,
+    /// 配合 --build 使用的 eucli-run 动作名（默认 package）
+    #[arg(
+        long = "build-action",
+        default_value = "package",
+        value_name = "ACTION"
+    )]
+    build_action: String,
     /// 覆盖已存在的发布
     #[arg(long)]
     force: bool,
@@ -422,10 +432,7 @@ fn run_publish(session: &Session, args: &PublishArgs) -> Result<i32> {
     let version = common::read_version(&app_dir, &facts.version_source)?;
     let icon = common::build_catalog_icon(&app_dir, &facts.icon)?;
 
-    let zip_path = match &args.zip {
-        Some(path) => path.clone(),
-        None => verify::latest_artifact_in_dist(&protocol_dir)?,
-    };
+    let zip_path = resolve_publish_artifact(session, args, &app_dir, &protocol_dir, &facts)?;
     let verified = verify::verify_store_package(&app_dir, Some(&zip_path), None)?;
 
     let entry = catalog::build_fw_catalog_entry(&facts, &version, &icon);
@@ -466,6 +473,44 @@ fn run_publish(session: &Session, args: &PublishArgs) -> Result<i32> {
         print_text(out.trim_end())?;
     }
     Ok(0)
+}
+
+/// Resolve the store package to publish.
+///
+/// `--build` drives the whole chain: `eucli-run run <id> <action> --json`
+/// produces the raw ZIP, which is then wrapped into a store package under the
+/// protocol `dist` directory. Without `--build` the explicit `--zip` or the
+/// newest artifact in `dist` is used unchanged.
+fn resolve_publish_artifact(
+    session: &Session,
+    args: &PublishArgs,
+    app_dir: &Path,
+    protocol_dir: &Path,
+    facts: &manifest::ManifestFacts,
+) -> Result<PathBuf> {
+    if !args.build {
+        return match &args.zip {
+            Some(path) => Ok(path.clone()),
+            None => verify::latest_artifact_in_dist(protocol_dir),
+        };
+    }
+    let build_action = args.build_action.trim();
+    if build_action.is_empty() {
+        return Err(FwReleaseError::Validation(
+            "--build-action 不能为空".to_string(),
+        ));
+    }
+    // `--app` names the eucli-run repository; `--app-dir` falls back to the
+    // manifest id so the build always targets the app being published.
+    let repo_id = args.source.app.as_deref().unwrap_or(&facts.id);
+    let receipt = session.run_client().run_action_json(
+        repo_id,
+        build_action,
+        session.eucli_run_registry.as_deref(),
+    )?;
+    let raw_zip = runner::extract_artifact_path(&receipt, app_dir)?;
+    let packed = packager::pack_store_package(app_dir, &raw_zip, PackageForm::Archive, None)?;
+    Ok(packed.path)
 }
 
 fn run_unpublish(session: &Session, args: &UnpublishArgs) -> Result<i32> {

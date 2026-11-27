@@ -7,7 +7,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Output, Stdio};
 
 use serde_json::Value;
 
@@ -65,6 +65,14 @@ pub trait EucliRunClient {
 
     /// List registered applications as JSON.
     fn list_apps_json(&self, registry_override: Option<&Path>) -> Result<Value>;
+
+    /// Invoke `<eucli-run> [--registry <PATH>] run <app_id> <action> --json` and return the parsed receipt JSON.
+    fn run_action_json(
+        &self,
+        app_id: &str,
+        action: &str,
+        registry_override: Option<&Path>,
+    ) -> Result<Value>;
 }
 
 /// Client for the delegated `eucli-release` CLI.
@@ -152,6 +160,71 @@ impl EucliRunClient for CliEucliRunClient {
             _ => Err(failed_output(DEFAULT_RUN_BIN, action, &output)),
         }
     }
+
+    fn run_action_json(
+        &self,
+        app_id: &str,
+        action: &str,
+        registry_override: Option<&Path>,
+    ) -> Result<Value> {
+        let executable = resolve_bin(Some(&self.bin_name), DEFAULT_RUN_BIN)?;
+        let call = format!("run {app_id} {action}");
+        let mut args: Vec<OsString> = Vec::new();
+        push_registry_arg(&mut args, registry_override);
+        args.push("run".into());
+        args.push(app_id.into());
+        args.push(action.into());
+        args.push("--json".into());
+
+        let output = run_tool_streaming_stderr(&executable, &args, DEFAULT_RUN_BIN, &call)?;
+        if !output.status.success() {
+            return Err(streamed_failure(DEFAULT_RUN_BIN, &call, &output));
+        }
+        let receipt = parse_stdout_json(DEFAULT_RUN_BIN, &call, &output)?;
+        let status = receipt.get("status").and_then(Value::as_str);
+        if status != Some("succeeded") {
+            let detail = receipt_error_field(&receipt)
+                .map(str::to_string)
+                .unwrap_or_else(|| receipt.to_string());
+            return Err(FwReleaseError::Runner(format!(
+                "{DEFAULT_RUN_BIN} {call} 回执状态为 {}：{detail}",
+                status.unwrap_or("（缺失）")
+            )));
+        }
+        Ok(receipt)
+    }
+}
+
+/// Extract the packaged artifact path from a `eucli-run run --json` receipt.
+///
+/// Relative paths resolve against `app_dir`, absolute paths are used verbatim
+/// and the result must name an existing regular file.
+pub fn extract_artifact_path(receipt: &Value, app_dir: &Path) -> Result<PathBuf> {
+    let raw_path = receipt
+        .get("data")
+        .and_then(|data| data.get("artifact"))
+        .and_then(|artifact| artifact.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            FwReleaseError::Runner(format!(
+                "{DEFAULT_RUN_BIN} 回执缺少 data.artifact.path，无法定位打包产物"
+            ))
+        })?;
+    let candidate = Path::new(raw_path);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        app_dir.join(candidate)
+    };
+    if !resolved.is_file() {
+        return Err(FwReleaseError::Runner(format!(
+            "{DEFAULT_RUN_BIN} 回执中的打包产物不存在或不是文件：{}",
+            resolved.display()
+        )));
+    }
+    Ok(resolved)
 }
 
 /// `eucli-release` client backed by a subprocess.
@@ -244,6 +317,60 @@ fn run_tool(executable: &Path, args: &[OsString], label: &str, action: &str) -> 
         .args(args)
         .output()
         .map_err(|error| FwReleaseError::Runner(format!("启动 {label} {action} 失败：{error}")))
+}
+
+/// Spawn `executable` with stdin closed, stdout captured and stderr inherited.
+///
+/// Long-running builds (`eucli-run run …`) emit their progress on stderr, so it
+/// must reach the user live; only stdout (the JSON receipt) is captured.
+fn run_tool_streaming_stderr(
+    executable: &Path,
+    args: &[OsString],
+    label: &str,
+    action: &str,
+) -> Result<Output> {
+    Command::new(executable)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| FwReleaseError::Runner(format!("启动 {label} {action} 失败：{error}")))
+}
+
+/// Render a failed streamed subprocess into a runner error.
+///
+/// A parseable stdout receipt contributes its `error` summary; otherwise the
+/// standard [`failed_output`] rendering (without a duplicated stderr, since it
+/// was inherited) is used.
+fn streamed_failure(label: &str, action: &str, output: &Output) -> FwReleaseError {
+    let receipt_error = serde_json::from_slice::<Value>(&output.stdout)
+        .ok()
+        .and_then(|receipt| receipt_error_field(&receipt).map(str::to_string));
+    match receipt_error {
+        Some(detail) => FwReleaseError::Runner(format!(
+            "{label} {action} 执行失败（{}）：{detail}",
+            describe_exit_status(&output.status)
+        )),
+        None => failed_output(label, action, output),
+    }
+}
+
+/// Human-readable exit status: numeric code or a signal termination note.
+fn describe_exit_status(status: &ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("退出码 {code}"),
+        None => "被信号终止".to_string(),
+    }
+}
+
+/// Read the non-empty `error` string of a receipt, when one is present.
+fn receipt_error_field(receipt: &Value) -> Option<&str> {
+    receipt
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
 }
 
 /// Spawn a tool expected to exit `0` and print a JSON document.
@@ -583,6 +710,152 @@ mod tests {
         let error = client.list_apps_json(None).unwrap_err().to_string();
         assert!(error.contains("退出码 3"), "{error}");
         assert!(error.contains("registry-broke"), "{error}");
+    }
+
+    #[test]
+    fn run_client_executes_action_and_returns_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("dist").join("ai-draw-0.1.9.zip");
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(&artifact, b"zip-bytes").unwrap();
+        let log = dir.path().join("run.args");
+        let receipt = serde_json::json!({
+            "contractVersion": 1,
+            "repo": "ai-draw",
+            "action": "package",
+            "status": "succeeded",
+            "exitCode": 0,
+            "error": "",
+            "data": {
+                "result": { "zipName": "ai-draw-0.1.9.zip" },
+                "artifact": { "path": path_text(&artifact) }
+            }
+        });
+        let bin = write_shim(
+            dir.path(),
+            "mock-run",
+            Some(&log),
+            &[receipt.to_string()],
+            None,
+            0,
+        );
+        let registry = dir.path().join("registry.json");
+        let client = CliEucliRunClient::new(path_text(&bin));
+
+        let returned = client
+            .run_action_json("ai-draw", "package", Some(&registry))
+            .unwrap();
+        assert_eq!(returned["status"], "succeeded");
+        assert_eq!(
+            read_log(&log),
+            vec![
+                "--registry".to_string(),
+                path_text(&registry),
+                "run".to_string(),
+                "ai-draw".to_string(),
+                "package".to_string(),
+                "--json".to_string(),
+            ]
+        );
+        assert_eq!(
+            extract_artifact_path(&returned, dir.path()).unwrap(),
+            artifact
+        );
+    }
+
+    #[test]
+    fn run_client_rejects_nonzero_exit_and_unfinished_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed_receipt = serde_json::json!({
+            "status": "failed",
+            "exitCode": 2,
+            "error": "cargo build 失败：缺少依赖",
+            "data": { "result": null, "artifact": {} }
+        });
+
+        let nonzero = write_shim(
+            dir.path(),
+            "nonzero-run",
+            None,
+            &[failed_receipt.to_string()],
+            None,
+            2,
+        );
+        let client = CliEucliRunClient::new(path_text(&nonzero));
+        let error = client
+            .run_action_json("ai-draw", "package", None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("退出码 2"), "{error}");
+        assert!(error.contains("cargo build 失败：缺少依赖"), "{error}");
+
+        let unfinished = write_shim(
+            dir.path(),
+            "unfinished-run",
+            None,
+            &[failed_receipt.to_string()],
+            None,
+            0,
+        );
+        let client = CliEucliRunClient::new(path_text(&unfinished));
+        let error = client
+            .run_action_json("ai-draw", "package", None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("回执状态为 failed"), "{error}");
+        assert!(error.contains("cargo build 失败：缺少依赖"), "{error}");
+    }
+
+    #[test]
+    fn extract_artifact_path_accepts_absolute_and_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let absolute = dir.path().join("artifacts").join("absolute.zip");
+        fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+        fs::write(&absolute, b"absolute").unwrap();
+        let relative = dir.path().join("dist").join("relative.zip");
+        fs::create_dir_all(relative.parent().unwrap()).unwrap();
+        fs::write(&relative, b"relative").unwrap();
+
+        let absolute_receipt = serde_json::json!({
+            "data": { "artifact": { "path": format!("  {}  ", path_text(&absolute)) } }
+        });
+        assert_eq!(
+            extract_artifact_path(&absolute_receipt, dir.path()).unwrap(),
+            absolute
+        );
+
+        let relative_receipt = serde_json::json!({
+            "data": { "artifact": { "path": "dist/relative.zip" } }
+        });
+        assert_eq!(
+            extract_artifact_path(&relative_receipt, dir.path()).unwrap(),
+            relative
+        );
+    }
+
+    #[test]
+    fn extract_artifact_path_reports_missing_and_absent_files() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = serde_json::json!({ "data": { "artifact": {} } });
+        let error = extract_artifact_path(&missing, dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("data.artifact.path"), "{error}");
+
+        let blank = serde_json::json!({ "data": { "artifact": { "path": "   " } } });
+        let error = extract_artifact_path(&blank, dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("data.artifact.path"), "{error}");
+
+        let absent = serde_json::json!({
+            "data": { "artifact": { "path": path_text(&dir.path().join("ghost.zip")) } }
+        });
+        let error = extract_artifact_path(&absent, dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("不存在或不是文件"), "{error}");
     }
 
     #[test]
