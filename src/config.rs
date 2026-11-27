@@ -1,12 +1,14 @@
 //! Pure portable configuration (`config.toml` next to the executable).
 //!
-//! T01 fixes the module surface; T03 implements the bodies.
+//! There is deliberately no global config directory: the file always travels
+//! with the executable unless an explicit `--config` path is provided.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{FwReleaseError, Result};
 
 /// Portable configuration shared by every subcommand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,16 +39,115 @@ fn default_target() -> String {
 }
 
 /// Resolve the config file path: explicit flag first, otherwise next to the exe.
-pub fn resolve_config_path(_explicit: Option<&Path>) -> Result<PathBuf> {
-    todo!("implemented in T03")
+pub fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    let executable = std::env::current_exe()
+        .map_err(|error| FwReleaseError::io("获取当前可执行文件路径失败", error))?;
+    let directory = executable.parent().ok_or(FwReleaseError::ExeDirNotFound)?;
+    Ok(directory.join("config.toml"))
 }
 
 /// Load the config, falling back to defaults when the file does not exist.
-pub fn load_config(_path: &Path) -> Result<FwConfig> {
-    todo!("implemented in T03")
+pub fn load_config(path: &Path) -> Result<FwConfig> {
+    if !path.exists() {
+        return Ok(FwConfig::default());
+    }
+    let text = fs::read_to_string(path).map_err(|error| {
+        FwReleaseError::io(format!("读取配置文件失败：{}", path.display()), error)
+    })?;
+    let config: FwConfig = toml::from_str(&text)
+        .map_err(|error| FwReleaseError::Config(format!("解析配置文件失败：{error}")))?;
+    validate(&config)?;
+    Ok(config)
 }
 
 /// Persist the config, creating parent directories as needed.
-pub fn save_config(_path: &Path, _config: &FwConfig) -> Result<()> {
-    todo!("implemented in T03")
+pub fn save_config(path: &Path, config: &FwConfig) -> Result<()> {
+    validate(config)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|error| {
+                FwReleaseError::io(format!("创建配置目录失败：{}", parent.display()), error)
+            })?;
+        }
+    }
+    let text = toml::to_string_pretty(config)
+        .map_err(|error| FwReleaseError::Config(format!("序列化配置失败：{error}")))?;
+    fs::write(path, text)
+        .map_err(|error| FwReleaseError::io(format!("写入配置文件失败：{}", path.display()), error))
+}
+
+fn validate(config: &FwConfig) -> Result<()> {
+    if config.default_target.trim().is_empty() {
+        return Err(FwReleaseError::Config(
+            "配置项 default_target 不能为空".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_config_returns_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = load_config(&dir.path().join("config.toml")).unwrap();
+        assert_eq!(config, FwConfig::default());
+        assert_eq!(config.default_target, "fast-window");
+        assert!(config.eucli_release_bin.is_none());
+        assert!(config.eucli_run_bin.is_none());
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("config.toml");
+        let config = FwConfig {
+            default_target: "staging".to_string(),
+            eucli_release_bin: Some("C:/tools/eucli-release.cmd".to_string()),
+            eucli_run_bin: Some("eucli-run".to_string()),
+        };
+
+        save_config(&path, &config).unwrap();
+        assert!(path.is_file());
+        assert_eq!(load_config(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn explicit_path_wins_over_portable_location() {
+        let explicit = Path::new("custom").join("config.toml");
+        assert_eq!(resolve_config_path(Some(&explicit)).unwrap(), explicit);
+    }
+
+    #[test]
+    fn portable_path_sits_next_to_the_executable() {
+        let executable = std::env::current_exe().unwrap();
+        let expected = executable.parent().unwrap().join("config.toml");
+        assert_eq!(resolve_config_path(None).unwrap(), expected);
+    }
+
+    #[test]
+    fn empty_default_target_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config = FwConfig {
+            default_target: "   ".to_string(),
+            eucli_release_bin: None,
+            eucli_run_bin: None,
+        };
+
+        let save_error = save_config(&path, &config).unwrap_err();
+        assert!(matches!(save_error, FwReleaseError::Config(_)));
+        assert!(save_error.to_string().contains("default_target"));
+        assert!(!path.exists());
+
+        fs::write(&path, "default_target = \"  \"\n").unwrap();
+        let load_error = load_config(&path).unwrap_err();
+        assert!(matches!(load_error, FwReleaseError::Config(_)));
+        assert!(load_error.to_string().contains("default_target"));
+    }
 }
