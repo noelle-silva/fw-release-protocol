@@ -249,7 +249,7 @@ pub fn pack_store_package(
     app_dir: &Path,
     raw_zip: &Path,
     form: PackageForm,
-    out_dir: Option<&Path>,
+    out_dir: &Path,
 ) -> Result<PackResult> {
     let protocol_dir = manifest::locate_protocol_dir(app_dir)?;
     let facts = manifest::load_manifest_facts(&protocol_dir)?;
@@ -264,7 +264,7 @@ pub fn pack_store_package(
         )));
     }
 
-    let output_dir = resolve_output_dir(&protocol_dir, out_dir)?;
+    let output_dir = resolve_output_dir(out_dir)?;
     let temp_dir =
         tempfile::tempdir().map_err(|error| FwReleaseError::io("创建临时目录失败", error))?;
     unpack_zip_safe(raw_zip, temp_dir.path())?;
@@ -316,13 +316,15 @@ pub fn pack_store_package(
 }
 
 /// Resolve the package output directory as an absolute, lexically normalized
-/// path: relative overrides resolve against the protocol directory, absolute
-/// overrides are used verbatim and the default is `<protocol_dir>/dist`.
-fn resolve_output_dir(protocol_dir: &Path, out_dir: Option<&Path>) -> Result<PathBuf> {
-    let candidate = match out_dir {
-        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
-        Some(dir) => protocol_dir.join(dir),
-        None => protocol_dir.join("dist"),
+/// path: absolute values are used verbatim and relative values resolve against
+/// the current working directory (never against the protocol source tree).
+fn resolve_output_dir(out_dir: &Path) -> Result<PathBuf> {
+    let candidate = if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else {
+        let current_dir = std::env::current_dir()
+            .map_err(|error| FwReleaseError::io("获取当前工作目录失败", error))?;
+        current_dir.join(out_dir)
     };
     std::path::absolute(&candidate).map_err(|error| {
         FwReleaseError::io(
@@ -413,11 +415,13 @@ mod tests {
         app_dir: PathBuf,
         protocol_dir: PathBuf,
         base_zip: PathBuf,
+        out_dir: PathBuf,
     }
 
     fn pack_fixture() -> PackFixture {
         let root = tempfile::tempdir().unwrap();
-        let app_dir = root.path().to_path_buf();
+        let app_dir = root.path().join("app");
+        fs::create_dir_all(&app_dir).unwrap();
         let protocol_dir = app_dir.join(".fast-window-dev-protocol");
         fs::create_dir_all(&protocol_dir).unwrap();
         fs::write(app_dir.join("release.json"), r#"{ "version": "2.3.4" }"#).unwrap();
@@ -454,12 +458,42 @@ mod tests {
         let base_zip = app_dir.join("sample-app_2.3.4_windows-x64.zip");
         pack_zip_dir(&base_dir, &base_zip).unwrap();
 
+        // The default store output lives outside the application source tree.
+        let out_dir = root.path().join("store-out");
+
         PackFixture {
             _root: root,
             app_dir,
             protocol_dir,
             base_zip,
+            out_dir,
         }
+    }
+
+    /// Snapshot every path under `root`: directories contribute their path,
+    /// regular files additionally contribute their modification time. Windows
+    /// updates directory mtimes lazily (flushed only when the OS gets to it),
+    /// so directory timestamps cannot witness "untouched"; file timestamps can.
+    fn snapshot_tree(root: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
+        let mut snapshot: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(current) = pending.pop() {
+            let entries = fs::read_dir(&current).unwrap();
+            for entry in entries {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let file_type = entry.file_type().unwrap();
+                let modified = if file_type.is_dir() {
+                    pending.push(path.clone());
+                    None
+                } else {
+                    entry.metadata().unwrap().modified().ok()
+                };
+                snapshot.push((path, modified));
+            }
+        }
+        snapshot.sort_by(|left, right| left.0.cmp(&right.0));
+        snapshot
     }
 
     #[test]
@@ -469,14 +503,11 @@ mod tests {
             &fixture.app_dir,
             &fixture.base_zip,
             PackageForm::Archive,
-            None,
+            &fixture.out_dir,
         )
         .unwrap();
 
-        let expected_path = fixture
-            .protocol_dir
-            .join("dist")
-            .join("sample-app_2.3.4_windows-x64.zip");
+        let expected_path = fixture.out_dir.join("sample-app_2.3.4_windows-x64.zip");
         assert_eq!(result.path, std::path::absolute(&expected_path).unwrap());
         assert_eq!(result.name, "sample-app_2.3.4_windows-x64.zip");
         let expected_sha = sha256_file_hex(&result.path).unwrap();
@@ -522,44 +553,87 @@ mod tests {
     }
 
     #[test]
-    fn relative_out_dir_resolves_under_protocol_dir() {
-        let fixture = pack_fixture();
-        let result = pack_store_package(
-            &fixture.app_dir,
-            &fixture.base_zip,
-            PackageForm::Archive,
-            Some(Path::new("out/pkgs")),
-        )
-        .unwrap();
+    fn relative_out_dir_resolves_against_current_dir() {
+        let current_dir = std::env::current_dir().unwrap();
+        let expected = std::path::absolute(current_dir.join("relative/pkgs")).unwrap();
+        assert_eq!(
+            resolve_output_dir(Path::new("relative/pkgs")).unwrap(),
+            expected
+        );
+    }
 
-        let expected_dir = std::path::absolute(fixture.protocol_dir.join("out/pkgs")).unwrap();
-        assert_eq!(result.path.parent().unwrap(), expected_dir.as_path());
-        assert!(result.path.is_file());
-        assert!(!fixture.protocol_dir.join("dist").exists());
+    #[test]
+    fn absolute_out_dir_resolves_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let absolute = dir.path().join("absolute-out");
+        assert_eq!(
+            resolve_output_dir(&absolute).unwrap(),
+            std::path::absolute(&absolute).unwrap()
+        );
     }
 
     #[test]
     fn absolute_out_dir_is_used_verbatim() {
         let fixture = pack_fixture();
-        let out_dir = fixture.app_dir.join("absolute-out");
         let result = pack_store_package(
             &fixture.app_dir,
             &fixture.base_zip,
             PackageForm::Archive,
-            Some(&out_dir),
+            &fixture.out_dir,
         )
         .unwrap();
 
         let expected =
-            std::path::absolute(out_dir.join("sample-app_2.3.4_windows-x64.zip")).unwrap();
+            std::path::absolute(fixture.out_dir.join("sample-app_2.3.4_windows-x64.zip")).unwrap();
         assert_eq!(result.path, expected);
         assert!(result.path.is_file());
     }
 
     #[test]
+    fn pack_never_writes_into_app_dir_or_protocol_dir() {
+        let fixture = pack_fixture();
+        let before = snapshot_tree(fixture._root.path());
+
+        let archived = pack_store_package(
+            &fixture.app_dir,
+            &fixture.base_zip,
+            PackageForm::Archive,
+            &fixture.out_dir,
+        )
+        .unwrap();
+        let exploded_out = fixture.out_dir.join("exploded");
+        let exploded = pack_store_package(
+            &fixture.app_dir,
+            &fixture.base_zip,
+            PackageForm::Exploded,
+            &exploded_out,
+        )
+        .unwrap();
+
+        assert!(archived
+            .path
+            .starts_with(std::path::absolute(&fixture.out_dir).unwrap()));
+        assert!(exploded
+            .path
+            .starts_with(std::path::absolute(&fixture.out_dir).unwrap()));
+        assert!(!fixture.app_dir.join("dist").exists());
+        assert!(!fixture.protocol_dir.join("dist").exists());
+
+        // Only the external output root may gain entries; every pre-existing
+        // path under the fixture root keeps its exact modification state.
+        let after = snapshot_tree(fixture._root.path());
+        let outside_output: Vec<_> = after
+            .iter()
+            .filter(|(path, _)| !path.starts_with(&fixture.out_dir))
+            .cloned()
+            .collect();
+        assert_eq!(before, outside_output);
+    }
+
+    #[test]
     fn exploded_form_overlays_and_preserves_unrelated_entries() {
         let fixture = pack_fixture();
-        let instance_dir = fixture.app_dir.join("instance");
+        let instance_dir = fixture.out_dir.join("instance");
         fs::create_dir_all(instance_dir.join("data")).unwrap();
         fs::write(instance_dir.join("data/keep.txt"), "keep").unwrap();
         fs::write(instance_dir.join("sample-app.exe"), "old-exe").unwrap();
@@ -568,7 +642,7 @@ mod tests {
             &fixture.app_dir,
             &fixture.base_zip,
             PackageForm::Exploded,
-            Some(Path::new("../instance")),
+            &instance_dir,
         )
         .unwrap();
 
@@ -607,7 +681,7 @@ mod tests {
             &fixture.app_dir,
             &fixture.base_zip,
             PackageForm::Archive,
-            None,
+            &fixture.out_dir,
         )
         .unwrap();
         let inspect = tempfile::tempdir().unwrap();
@@ -625,7 +699,7 @@ mod tests {
             &fixture.app_dir,
             &fixture.base_zip,
             PackageForm::Archive,
-            None,
+            &fixture.out_dir,
         )
         .unwrap_err()
         .to_string();
@@ -657,7 +731,7 @@ mod tests {
             &fixture.app_dir,
             &fixture.base_zip,
             PackageForm::Archive,
-            None,
+            &fixture.out_dir,
         )
         .unwrap_err()
         .to_string();
@@ -670,11 +744,12 @@ mod tests {
     #[test]
     fn rejects_missing_source_manifest() {
         let dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
         let error = pack_store_package(
             dir.path(),
             Path::new("whatever.zip"),
             PackageForm::Archive,
-            None,
+            out_dir.path(),
         )
         .unwrap_err()
         .to_string();

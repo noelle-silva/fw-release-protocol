@@ -15,8 +15,6 @@ use crate::error::{FwReleaseError, Result};
 use crate::manifest::{self, ManifestFacts};
 use crate::packager::unpack_zip_safe;
 
-/// Directory inside `<protocol_dir>` that carries packaged artifacts.
-const DIST_DIR_NAME: &str = "dist";
 /// Reserved store package directory that applications must not ship by default.
 const RESERVED_DATA_DIR_NAME: &str = "data";
 
@@ -62,29 +60,26 @@ pub struct VerifyResult {
     pub catalog: Option<CatalogCheckResult>,
 }
 
-/// Locate the most recently modified artifact in `<protocol_dir>/dist`.
+/// Locate the most recently modified artifact directly inside `out_dir`.
 ///
-/// Hidden files and directories are ignored; the most recently modified file
-/// wins and equal modification times tie-break on the file name ascending.
-pub fn latest_artifact_in_dist(protocol_dir: &Path) -> Result<PathBuf> {
-    let out_dir = protocol_dir.join(DIST_DIR_NAME);
-    let entries = fs::read_dir(&out_dir).map_err(|_| dist_unreadable_error(&out_dir))?;
+/// Hidden files and directories are ignored; only regular files are
+/// considered, the most recently modified file wins and equal modification
+/// times tie-break on the file name ascending.
+pub fn latest_artifact_in_dir(out_dir: &Path) -> Result<PathBuf> {
+    let unreadable = || out_dir_unreadable_error(out_dir);
+    let entries = fs::read_dir(out_dir).map_err(|_| unreadable())?;
     let mut files: Vec<(SystemTime, String, PathBuf)> = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|_| dist_unreadable_error(&out_dir))?;
+        let entry = entry.map_err(|_| unreadable())?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
-        let file_type = entry
-            .file_type()
-            .map_err(|_| dist_unreadable_error(&out_dir))?;
+        let file_type = entry.file_type().map_err(|_| unreadable())?;
         if !file_type.is_file() {
             continue;
         }
-        let metadata = entry
-            .metadata()
-            .map_err(|_| dist_unreadable_error(&out_dir))?;
+        let metadata = entry.metadata().map_err(|_| unreadable())?;
         let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         files.push((modified, name, entry.path()));
     }
@@ -95,15 +90,15 @@ pub fn latest_artifact_in_dist(protocol_dir: &Path) -> Result<PathBuf> {
         .map(|(_, _, path)| path)
         .ok_or_else(|| {
             FwReleaseError::Verification(format!(
-                "协议目录产出区没有成品文件：{}（可用 --zip 指定成品）",
+                "商店包产出目录没有成品文件：{}（可用 --zip 指定成品）",
                 out_dir.display()
             ))
         })
 }
 
-fn dist_unreadable_error(out_dir: &Path) -> FwReleaseError {
+fn out_dir_unreadable_error(out_dir: &Path) -> FwReleaseError {
     FwReleaseError::Verification(format!(
-        "协议目录产出区不可读：{}（可用 --zip 指定成品）",
+        "商店包产出目录不可读：{}（可用 --zip 指定成品）",
         out_dir.display()
     ))
 }
@@ -115,18 +110,15 @@ fn dist_unreadable_error(out_dir: &Path) -> FwReleaseError {
 /// `no-reserved-data-dir` and the optional local `catalog-entry` comparison.
 pub fn verify_store_package(
     app_dir: &Path,
-    zip_path: Option<&Path>,
+    zip_path: &Path,
     catalog_path: Option<&Path>,
 ) -> Result<VerifyResult> {
     let protocol_dir = manifest::locate_protocol_dir(app_dir)?;
     let facts = manifest::load_manifest_facts(&protocol_dir)?;
     let version = read_version(app_dir, &facts.version_source)?;
 
-    let resolved_zip = match zip_path {
-        Some(path) if !path.to_string_lossy().trim().is_empty() => path.to_path_buf(),
-        _ => latest_artifact_in_dist(&protocol_dir)?,
-    };
-    let artifact = artifact_facts(&resolved_zip)?;
+    // `artifact_facts` rejects empty paths, missing files and empty files.
+    let artifact = artifact_facts(zip_path)?;
 
     let temp_dir =
         tempfile::tempdir().map_err(|error| FwReleaseError::io("创建临时目录失败", error))?;
@@ -460,12 +452,14 @@ mod tests {
         _root_dir: tempfile::TempDir,
         root: PathBuf,
         protocol_dir: PathBuf,
+        out_dir: PathBuf,
         zip_path: PathBuf,
     }
 
     fn create_verify_fixture(options: FixtureOptions) -> VerifyFixture {
         let root_dir = tempfile::tempdir().unwrap();
-        let root = root_dir.path().to_path_buf();
+        let root = root_dir.path().join("app");
+        fs::create_dir_all(&root).unwrap();
         let protocol_dir = root.join(".fast-window-dev-protocol");
         fs::create_dir_all(&protocol_dir).unwrap();
         fs::write(root.join("release.json"), r#"{ "version": "1.2.3" }"#).unwrap();
@@ -529,9 +523,10 @@ mod tests {
         }
         write_json(&package_dir.join("fw-app.json"), &packaged);
 
-        let dist_dir = protocol_dir.join("dist");
-        fs::create_dir_all(&dist_dir).unwrap();
-        let zip_path = dist_dir.join(
+        // The store output directory is external to the application source tree.
+        let out_dir = root_dir.path().join("store-out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let zip_path = out_dir.join(
             options
                 .zip_name
                 .unwrap_or_else(|| "sample-app-1.2.3-windows.zip".to_string()),
@@ -542,6 +537,7 @@ mod tests {
             _root_dir: root_dir,
             root,
             protocol_dir,
+            out_dir,
             zip_path,
         }
     }
@@ -562,7 +558,7 @@ mod tests {
     #[test]
     fn complete_package_verifies_and_reports_summary() {
         let fixture = create_verify_fixture(FixtureOptions::default());
-        let result = verify_store_package(&fixture.root, None, None).unwrap();
+        let result = verify_store_package(&fixture.root, &fixture.zip_path, None).unwrap();
 
         assert_eq!(result.app_id, "sample-app");
         assert_eq!(result.version, "1.2.3");
@@ -581,6 +577,7 @@ mod tests {
         );
         assert!(result.checks.iter().all(|check| check.ok));
         assert_eq!(result.catalog, None);
+        assert!(!fixture.protocol_dir.join("dist").exists());
     }
 
     #[test]
@@ -590,17 +587,23 @@ mod tests {
             omit_packaged_commands: true,
             ..FixtureOptions::default()
         });
-        let result = verify_store_package(&fixture.root, None, None).unwrap();
+        let result = verify_store_package(&fixture.root, &fixture.zip_path, None).unwrap();
         assert_eq!(result.app_id, "sample-app");
     }
 
     #[test]
-    fn default_artifact_is_located_without_name_guessing() {
+    fn latest_artifact_is_located_without_name_guessing() {
         let fixture = create_verify_fixture(FixtureOptions {
             zip_name: Some("sample-app_1.2.3_windows-x64.zip".to_string()),
             ..FixtureOptions::default()
         });
-        let result = verify_store_package(&fixture.root, None, None).unwrap();
+        let latest = latest_artifact_in_dir(&fixture.out_dir).unwrap();
+        assert_eq!(
+            latest.file_name().unwrap(),
+            "sample-app_1.2.3_windows-x64.zip"
+        );
+
+        let result = verify_store_package(&fixture.root, &latest, None).unwrap();
         assert_eq!(
             result.artifact.file_name,
             "sample-app_1.2.3_windows-x64.zip"
@@ -608,35 +611,36 @@ mod tests {
     }
 
     #[test]
-    fn default_artifact_prefers_most_recent_modification() {
+    fn latest_artifact_prefers_most_recent_modification() {
         let fixture = create_verify_fixture(FixtureOptions::default());
-        let stale_zip = fixture
-            .protocol_dir
-            .join("dist/sample-app-0.9.9-windows.zip");
+        let stale_zip = fixture.out_dir.join("sample-app-0.9.9-windows.zip");
         fs::copy(&fixture.zip_path, &stale_zip).unwrap();
         let past = SystemTime::now()
             .checked_sub(Duration::from_secs(60))
             .unwrap();
         set_modified(&stale_zip, past);
 
-        let result = verify_store_package(&fixture.root, None, None).unwrap();
+        let latest = latest_artifact_in_dir(&fixture.out_dir).unwrap();
+        assert_eq!(latest.file_name().unwrap(), "sample-app-1.2.3-windows.zip");
+
+        let result = verify_store_package(&fixture.root, &latest, None).unwrap();
         assert_eq!(result.artifact.file_name, "sample-app-1.2.3-windows.zip");
     }
 
     #[test]
-    fn explicit_artifact_wins_over_default_location() {
+    fn verifies_explicit_artifact_and_reports_missing() {
         let fixture = create_verify_fixture(FixtureOptions {
             zip_name: Some("sample-app_1.2.3_windows-x64.zip".to_string()),
             ..FixtureOptions::default()
         });
-        let result = verify_store_package(&fixture.root, Some(&fixture.zip_path), None).unwrap();
+        let result = verify_store_package(&fixture.root, &fixture.zip_path, None).unwrap();
         assert_eq!(
             result.artifact.file_name,
             "sample-app_1.2.3_windows-x64.zip"
         );
 
         let missing = fixture.root.join("missing.zip");
-        let error = verify_store_package(&fixture.root, Some(&missing), None)
+        let error = verify_store_package(&fixture.root, &missing, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("成品文件不存在"), "{error}");
@@ -653,7 +657,7 @@ mod tests {
             })),
             ..FixtureOptions::default()
         });
-        let error = verify_store_package(&fixture.root, None, None)
+        let error = verify_store_package(&fixture.root, &fixture.zip_path, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("清单 service 与源清单不一致"), "{error}");
@@ -669,7 +673,7 @@ mod tests {
             })),
             ..FixtureOptions::default()
         });
-        let result = verify_store_package(&fixture.root, None, None).unwrap();
+        let result = verify_store_package(&fixture.root, &fixture.zip_path, None).unwrap();
         let icon_check = result
             .checks
             .iter()
@@ -691,7 +695,7 @@ mod tests {
             })),
             ..FixtureOptions::default()
         });
-        let error = verify_store_package(&fixture.root, None, None)
+        let error = verify_store_package(&fixture.root, &fixture.zip_path, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("清单 icon 与源清单不一致"), "{error}");
@@ -703,7 +707,7 @@ mod tests {
             packaged_overrides: Some(json!({ "name": "Other App" })),
             ..FixtureOptions::default()
         });
-        let error = verify_store_package(&fixture.root, None, None)
+        let error = verify_store_package(&fixture.root, &fixture.zip_path, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("清单 name 与源清单不一致"), "{error}");
@@ -715,7 +719,7 @@ mod tests {
             packaged_overrides: Some(json!({ "version": "9.9.9" })),
             ..FixtureOptions::default()
         });
-        let error = verify_store_package(&fixture.root, None, None)
+        let error = verify_store_package(&fixture.root, &fixture.zip_path, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("包内版本"), "{error}");
@@ -727,7 +731,7 @@ mod tests {
             omit_icon: true,
             ..FixtureOptions::default()
         });
-        let error = verify_store_package(&fixture.root, None, None)
+        let error = verify_store_package(&fixture.root, &fixture.zip_path, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("缺少图标"), "{error}");
@@ -739,7 +743,7 @@ mod tests {
             omit_exe: true,
             ..FixtureOptions::default()
         });
-        let error = verify_store_package(&fixture.root, None, None)
+        let error = verify_store_package(&fixture.root, &fixture.zip_path, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("缺少入口程序"), "{error}");
@@ -751,7 +755,7 @@ mod tests {
             include_data_dir: true,
             ..FixtureOptions::default()
         });
-        let error = verify_store_package(&blocked.root, None, None)
+        let error = verify_store_package(&blocked.root, &blocked.zip_path, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("不允许包含保留数据目录"), "{error}");
@@ -763,7 +767,7 @@ mod tests {
             ])),
             ..FixtureOptions::default()
         });
-        let result = verify_store_package(&allowed.root, None, None).unwrap();
+        let result = verify_store_package(&allowed.root, &allowed.zip_path, None).unwrap();
         assert!(result
             .checks
             .iter()
@@ -794,7 +798,8 @@ mod tests {
             }),
         );
 
-        let result = verify_store_package(&fixture.root, None, Some(&catalog_path)).unwrap();
+        let result =
+            verify_store_package(&fixture.root, &fixture.zip_path, Some(&catalog_path)).unwrap();
         let catalog = result.catalog.as_ref().unwrap();
         assert_eq!(catalog.id, "sample-app");
         assert_eq!(catalog.version, "1.2.3");
@@ -826,7 +831,7 @@ mod tests {
                 "plugins": [],
             }),
         );
-        let error = verify_store_package(&fixture.root, None, Some(&catalog_path))
+        let error = verify_store_package(&fixture.root, &fixture.zip_path, Some(&catalog_path))
             .unwrap_err()
             .to_string();
         assert!(error.contains("目录条目 sha256"), "{error}");
@@ -850,7 +855,7 @@ mod tests {
                 "plugins": [],
             }),
         );
-        let error = verify_store_package(&fixture.root, None, Some(&catalog_path))
+        let error = verify_store_package(&fixture.root, &fixture.zip_path, Some(&catalog_path))
             .unwrap_err()
             .to_string();
         assert!(error.contains("目录条目版本"), "{error}");
@@ -863,7 +868,7 @@ mod tests {
                 "plugins": [],
             }),
         );
-        let error = verify_store_package(&fixture.root, None, Some(&catalog_path))
+        let error = verify_store_package(&fixture.root, &fixture.zip_path, Some(&catalog_path))
             .unwrap_err()
             .to_string();
         assert!(
@@ -875,33 +880,31 @@ mod tests {
     #[test]
     fn latest_artifact_ignores_hidden_files_and_directories() {
         let dir = tempfile::tempdir().unwrap();
-        let protocol_dir = dir.path();
-        let dist = protocol_dir.join("dist");
-        fs::create_dir_all(dist.join("nested")).unwrap();
-        fs::write(dist.join("b.zip"), "b").unwrap();
-        fs::write(dist.join("a.zip"), "a").unwrap();
-        fs::write(dist.join(".hidden.zip"), "hidden").unwrap();
+        let out_dir = dir.path();
+        fs::create_dir_all(out_dir.join("nested")).unwrap();
+        fs::write(out_dir.join("b.zip"), "b").unwrap();
+        fs::write(out_dir.join("a.zip"), "a").unwrap();
+        fs::write(out_dir.join(".hidden.zip"), "hidden").unwrap();
 
         let now = SystemTime::now();
         let older = now.checked_sub(Duration::from_secs(60)).unwrap();
-        set_modified(&dist.join("a.zip"), older);
-        set_modified(&dist.join("b.zip"), older);
-        set_modified(&dist.join(".hidden.zip"), now);
+        set_modified(&out_dir.join("a.zip"), older);
+        set_modified(&out_dir.join("b.zip"), older);
+        set_modified(&out_dir.join(".hidden.zip"), now);
 
-        let latest = latest_artifact_in_dist(protocol_dir).unwrap();
+        let latest = latest_artifact_in_dir(out_dir).unwrap();
         assert_eq!(latest.file_name().unwrap(), "a.zip");
 
         let empty_dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(empty_dir.path().join("dist")).unwrap();
-        let error = latest_artifact_in_dist(empty_dir.path())
+        let error = latest_artifact_in_dir(empty_dir.path())
             .unwrap_err()
             .to_string();
-        assert!(error.contains("协议目录产出区没有成品文件"), "{error}");
+        assert!(error.contains("商店包产出目录没有成品文件"), "{error}");
 
         let missing_dir = tempfile::tempdir().unwrap();
-        let error = latest_artifact_in_dist(missing_dir.path())
+        let error = latest_artifact_in_dir(&missing_dir.path().join("absent"))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("协议目录产出区不可读"), "{error}");
+        assert!(error.contains("商店包产出目录不可读"), "{error}");
     }
 }
