@@ -91,15 +91,16 @@ fw-release-protocol verify (--app-dir <DIR> | --app <ID>) \
 
 ```text
 fw-release-protocol publish (--app-dir <DIR> | --app <ID>) [--zip <ZIP>] \
-    [--build [--build-action <ACTION>] [--out-dir <DIR>]] \
+    [--build [--build-action <ACTION>] [--cleanup-action <ACTION>] [--out-dir <DIR>]] \
     [--force] [--dry-run] [--json]
 ```
 
 | 选项 | 含义 |
 | --- | --- |
-| `--zip <ZIP>` | 显式指定待发布商店包；省略时取外部商店包产出目录最新成品。与 `--build`、`--out-dir` 互斥。 |
+| `--zip <ZIP>` | 显式指定待发布商店包；省略时取外部商店包产出目录最新成品。与 `--build`、`--out-dir`、`--cleanup-action` 互斥。 |
 | `--build` | 发布前先调用 `eucli-run run <ID> <ACTION> --json` 执行应用打包动作，拿到原始 ZIP 后自动 `pack` 成商店包再走后续流程。 |
 | `--build-action <ACTION>` | 配合 `--build` 使用的 `eucli-run` 动作名，默认 `package`。 |
+| `--cleanup-action <ACTION>` | 配合 `--build` 在发布流程结束后调用的 `eucli-run` 收尾动作名，默认 `package-cleanup`；应用未声明该动作则静默跳过，传空字符串禁用收尾调用。 |
 | `--out-dir <DIR>` | 配合 `--build` 指定商店包产出目录；省略时落到外部默认产出目录。与 `--zip` 互斥。 |
 | `--force` / `--dry-run` | 覆盖已存在发布 / 只预演不写远程。 |
 
@@ -117,10 +118,36 @@ fw-release-protocol publish (--app-dir <DIR> | --app <ID>) [--zip <ZIP>] \
 
 ```text
 fw-release-protocol publish --app ai-draw --build --dry-run   # 先预演
-fw-release-protocol publish --app ai-draw --build             # 构建 → 封装 → 校验 → 发布
+fw-release-protocol publish --app ai-draw --build             # 构建 → 封装 → 校验 → 上传 → 自动收尾清理
 ```
 
 使用 `--build` 时，`eucli-run` 的仓库 id 取 `--app`；若用 `--app-dir` 寻址，则回退为清单里的 `id`。打包动作写出的原始 ZIP 路径从回执 `data.artifact.path` 读取（相对路径按应用目录解析），随后交给 `pack` 封装为商店包，写入 `--out-dir` 指定的目录或外部默认产出目录（`<store_out_dir>/<app_id>` / `<配置目录>/dist/<app_id>`）。整条链路对应用源码目录纯只读。
+
+#### `--build` 完整生命周期与自动收尾
+
+```text
+构建（eucli-run run <ID> <build-action>）
+  → 封装（pack：原始 ZIP → 商店包）
+  → 校验（离线 verify_store_package）
+  → 上传（eucli-release publish）
+  → 自动收尾清理（可选 eucli-run 收尾动作）
+```
+
+只要打包动作成功返回，**无论后续封装、校验、上传成功还是失败**，退出前都会检查目标应用是否在 `eucli-run actions <ID> --json` 中声明了 `--cleanup-action`（默认 `package-cleanup`）：
+
+- **未声明**：静默跳过，普通仓库无需任何改动即可继续使用。
+- **已声明**：调用 `eucli-run run <ID> <cleanup-action> --json`；若打包回执的 `data.artifact.branch` 为非空字符串，则追加 `-- <branch>` 把临时分支名透传给收尾动作，由应用侧退役销毁临时分支与运行区。
+
+收尾失败按以下规则合并结果：
+
+| 主发布流程 | 收尾动作 | 最终结果 |
+| --- | --- | --- |
+| 成功 | 成功 | 成功 |
+| 成功 | 失败 | 返回收尾错误（非零退出码），绝不静默吞掉泄漏的临时分支 |
+| 失败 | 成功 | 保留原始主错误 |
+| 失败 | 失败 | `stderr` 打印收尾错误，主返回值仍为原始主错误 |
+
+收尾调用完全通过 `eucli-run` 的通用 `actions` / `run` 接口完成，`fw-release-protocol` 依然与 `eucli-cf` 零耦合；`--cleanup-action ""` 可显式禁用收尾调用。
 
 ### `unpublish`
 
@@ -167,7 +194,8 @@ fw-release-protocol publish --app ai-draw --dry-run
 # 6. 真正发布：本地校验通过后，交给 eucli-release 上传资产并写回目录
 fw-release-protocol publish --app ai-draw
 
-# 6b. 或者一条龙：--build 让 eucli-run 先执行打包动作，再封装、校验、发布
+# 6b. 或者一条龙：--build 让 eucli-run 先执行打包动作，再封装、校验、上传，
+#     最后由应用声明的 package-cleanup 动作自动收尾（未声明则跳过）
 fw-release-protocol publish --app ai-draw --build
 
 # 7. 需要下架时

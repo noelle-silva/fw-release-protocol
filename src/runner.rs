@@ -66,6 +66,19 @@ pub trait EucliRunClient {
     /// List registered applications as JSON.
     fn list_apps_json(&self, registry_override: Option<&Path>) -> Result<Value>;
 
+    /// Invoke `<eucli-run> [--registry <PATH>] actions <app_id> --json` and return the parsed JSON array.
+    fn list_actions_json(&self, app_id: &str, registry_override: Option<&Path>) -> Result<Value>;
+
+    /// Invoke `<eucli-run> [--registry <PATH>] run <app_id> <action> --json [-- <extra_args...>]`
+    /// and return the parsed receipt JSON.
+    fn run_action_json_with_args(
+        &self,
+        app_id: &str,
+        action: &str,
+        extra_args: &[String],
+        registry_override: Option<&Path>,
+    ) -> Result<Value>;
+
     /// Invoke `<eucli-run> [--registry <PATH>] run <app_id> <action> --json` and return the parsed receipt JSON.
     fn run_action_json(
         &self,
@@ -161,10 +174,33 @@ impl EucliRunClient for CliEucliRunClient {
         }
     }
 
-    fn run_action_json(
+    fn list_actions_json(&self, app_id: &str, registry_override: Option<&Path>) -> Result<Value> {
+        let executable = resolve_bin(Some(&self.bin_name), DEFAULT_RUN_BIN)?;
+        let action = format!("actions {app_id} --json");
+        let mut args: Vec<OsString> = Vec::new();
+        push_registry_arg(&mut args, registry_override);
+        args.push("actions".into());
+        args.push(app_id.into());
+        args.push("--json".into());
+
+        let output = run_tool(&executable, &args, DEFAULT_RUN_BIN, &action)?;
+        if !output.status.success() {
+            return Err(failed_output(DEFAULT_RUN_BIN, &action, &output));
+        }
+        let value = parse_stdout_json(DEFAULT_RUN_BIN, &action, &output)?;
+        if !value.is_array() {
+            return Err(FwReleaseError::Runner(format!(
+                "{DEFAULT_RUN_BIN} {action} 没有返回 JSON 数组：{value}"
+            )));
+        }
+        Ok(value)
+    }
+
+    fn run_action_json_with_args(
         &self,
         app_id: &str,
         action: &str,
+        extra_args: &[String],
         registry_override: Option<&Path>,
     ) -> Result<Value> {
         let executable = resolve_bin(Some(&self.bin_name), DEFAULT_RUN_BIN)?;
@@ -175,6 +211,10 @@ impl EucliRunClient for CliEucliRunClient {
         args.push(app_id.into());
         args.push(action.into());
         args.push("--json".into());
+        if !extra_args.is_empty() {
+            args.push("--".into());
+            args.extend(extra_args.iter().map(OsString::from));
+        }
 
         let output = run_tool_streaming_stderr(&executable, &args, DEFAULT_RUN_BIN, &call)?;
         if !output.status.success() {
@@ -193,6 +233,44 @@ impl EucliRunClient for CliEucliRunClient {
         }
         Ok(receipt)
     }
+
+    fn run_action_json(
+        &self,
+        app_id: &str,
+        action: &str,
+        registry_override: Option<&Path>,
+    ) -> Result<Value> {
+        self.run_action_json_with_args(app_id, action, &[], registry_override)
+    }
+}
+
+/// Whether an `eucli-run actions --json` array declares `action_name`.
+///
+/// Entries are expected to look like `{"name": "...", "command": "..."}`;
+/// anything else simply does not match.
+pub fn has_action(actions_json: &Value, action_name: &str) -> bool {
+    actions_json
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .any(|item| item.get("name").and_then(Value::as_str) == Some(action_name))
+        })
+        .unwrap_or(false)
+}
+
+/// Read an optional trimmed string field under `receipt.data.artifact[field]`.
+///
+/// Missing, non-string and blank values all collapse to `None`.
+pub fn extract_optional_artifact_field(receipt: &Value, field: &str) -> Option<String> {
+    receipt
+        .get("data")
+        .and_then(|data| data.get("artifact"))
+        .and_then(|artifact| artifact.get(field))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 /// Extract the packaged artifact path from a `eucli-run run --json` receipt.
@@ -804,6 +882,186 @@ mod tests {
             .to_string();
         assert!(error.contains("回执状态为 failed"), "{error}");
         assert!(error.contains("cargo build 失败：缺少依赖"), "{error}");
+    }
+
+    #[test]
+    fn run_client_lists_actions_and_rejects_bad_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("actions.args");
+        let bin = write_shim(
+            dir.path(),
+            "mock-actions",
+            Some(&log),
+            &[r#"[{"name":"package","command":"npm run package"}]"#.to_string()],
+            None,
+            0,
+        );
+        let registry = dir.path().join("registry.json");
+        let client = CliEucliRunClient::new(path_text(&bin));
+
+        let actions = client
+            .list_actions_json("ai-draw", Some(&registry))
+            .unwrap();
+        assert!(has_action(&actions, "package"));
+        assert_eq!(
+            read_log(&log),
+            vec![
+                "--registry".to_string(),
+                path_text(&registry),
+                "actions".to_string(),
+                "ai-draw".to_string(),
+                "--json".to_string(),
+            ]
+        );
+
+        let object = write_shim(
+            dir.path(),
+            "object-actions",
+            None,
+            &[r#"{"actions":[]}"#.to_string()],
+            None,
+            0,
+        );
+        let client = CliEucliRunClient::new(path_text(&object));
+        let error = client
+            .list_actions_json("ai-draw", None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("JSON 数组"), "{error}");
+
+        let failing = write_shim(
+            dir.path(),
+            "failing-actions",
+            None,
+            &["[]".to_string()],
+            Some("actions-broke"),
+            3,
+        );
+        let client = CliEucliRunClient::new(path_text(&failing));
+        let error = client
+            .list_actions_json("ai-draw", None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("退出码 3"), "{error}");
+        assert!(error.contains("actions-broke"), "{error}");
+    }
+
+    #[test]
+    fn run_client_passes_extra_args_after_double_dash() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("cleanup.args");
+        let receipt = serde_json::json!({
+            "status": "succeeded",
+            "exitCode": 0,
+            "error": "",
+            "data": { "artifact": { "branch": "000-ephemeral/pkg-123" } }
+        });
+        let bin = write_shim(
+            dir.path(),
+            "mock-cleanup",
+            Some(&log),
+            &[receipt.to_string()],
+            None,
+            0,
+        );
+        let registry = dir.path().join("registry.json");
+        let client = CliEucliRunClient::new(path_text(&bin));
+        let extra_args = vec![
+            "000-ephemeral/pkg-123".to_string(),
+            "second-arg".to_string(),
+        ];
+
+        let returned = client
+            .run_action_json_with_args("ai-draw", "package-cleanup", &extra_args, Some(&registry))
+            .unwrap();
+        assert_eq!(returned["status"], "succeeded");
+        assert_eq!(
+            read_log(&log),
+            vec![
+                "--registry".to_string(),
+                path_text(&registry),
+                "run".to_string(),
+                "ai-draw".to_string(),
+                "package-cleanup".to_string(),
+                "--json".to_string(),
+                "--".to_string(),
+                "000-ephemeral/pkg-123".to_string(),
+                "second-arg".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn run_client_without_extra_args_omits_double_dash() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("cleanup.args");
+        let receipt = serde_json::json!({ "status": "succeeded" });
+        let bin = write_shim(
+            dir.path(),
+            "mock-cleanup",
+            Some(&log),
+            &[receipt.to_string()],
+            None,
+            0,
+        );
+        let client = CliEucliRunClient::new(path_text(&bin));
+
+        client
+            .run_action_json_with_args("ai-draw", "package-cleanup", &[], None)
+            .unwrap();
+        assert_eq!(
+            read_log(&log),
+            vec![
+                "run".to_string(),
+                "ai-draw".to_string(),
+                "package-cleanup".to_string(),
+                "--json".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn has_action_matches_declared_names_only() {
+        let actions = serde_json::json!([
+            { "name": "package", "command": "npm run package" },
+            { "name": "package-cleanup", "command": "node cleanup.js" }
+        ]);
+        assert!(has_action(&actions, "package"));
+        assert!(has_action(&actions, "package-cleanup"));
+        assert!(!has_action(&actions, "package-publish"));
+        assert!(!has_action(&serde_json::json!([]), "package"));
+        assert!(!has_action(
+            &serde_json::json!([{ "command": "no-name" }]),
+            "package"
+        ));
+        assert!(!has_action(
+            &serde_json::json!({ "name": "package" }),
+            "package"
+        ));
+        assert!(!has_action(&serde_json::json!([{ "name": 1 }]), "package"));
+    }
+
+    #[test]
+    fn extract_optional_artifact_field_trims_and_filters_blanks() {
+        let receipt = serde_json::json!({
+            "data": { "artifact": { "branch": "  000-ephemeral/pkg-123  " } }
+        });
+        assert_eq!(
+            extract_optional_artifact_field(&receipt, "branch").as_deref(),
+            Some("000-ephemeral/pkg-123")
+        );
+
+        let blank = serde_json::json!({ "data": { "artifact": { "branch": "   " } } });
+        assert_eq!(extract_optional_artifact_field(&blank, "branch"), None);
+
+        let non_string = serde_json::json!({ "data": { "artifact": { "branch": 7 } } });
+        assert_eq!(extract_optional_artifact_field(&non_string, "branch"), None);
+
+        let absent = serde_json::json!({ "data": { "artifact": {} } });
+        assert_eq!(extract_optional_artifact_field(&absent, "branch"), None);
+
+        let no_data = serde_json::json!({ "status": "succeeded" });
+        assert_eq!(extract_optional_artifact_field(&no_data, "branch"), None);
     }
 
     #[test]
