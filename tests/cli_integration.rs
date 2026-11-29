@@ -83,9 +83,47 @@ fn write_config(dir: &Path, release_bin: Option<&Path>, run_bin: Option<&Path>) 
         default_target: "fast-window".to_string(),
         eucli_release_bin: release_bin.map(text),
         eucli_run_bin: run_bin.map(text),
+        store_out_dir: None,
     };
     save_config(&path, &config).unwrap();
     path
+}
+
+/// Snapshot every path under `root`: directories contribute their path,
+/// regular files additionally contribute their modification time. Windows
+/// updates directory mtimes lazily (flushed only when the OS gets to it), so
+/// directory timestamps cannot witness "untouched"; file timestamps can.
+fn snapshot_tree(root: &Path) -> Vec<(PathBuf, bool, Option<std::time::SystemTime>)> {
+    let mut snapshot = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let entries = fs::read_dir(&current)
+            .unwrap_or_else(|error| panic!("读取目录失败 {}：{error}", current.display()));
+        for entry in entries {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let file_type = entry.file_type().unwrap();
+            let is_file = file_type.is_file();
+            let modified = if file_type.is_dir() {
+                pending.push(path.clone());
+                None
+            } else {
+                entry.metadata().unwrap().modified().ok()
+            };
+            snapshot.push((path, is_file, modified));
+        }
+    }
+    snapshot.sort_by(|left, right| left.0.cmp(&right.0));
+    snapshot
+}
+
+fn assert_tree_unchanged(root: &Path, before: &[(PathBuf, bool, Option<std::time::SystemTime>)]) {
+    assert_eq!(
+        &snapshot_tree(root),
+        before,
+        "目录在执行期间被改动：{}",
+        root.display()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +415,7 @@ fn build_store_zip(fixture: &AppFixture, out_dir: &Path) -> PathBuf {
         &fixture.app_dir,
         &fixture.raw_zip,
         PackageForm::Archive,
-        Some(out_dir),
+        out_dir,
     )
     .unwrap()
     .path
@@ -394,7 +432,7 @@ fn build_broken_store_zip(root: &Path, app_dir: &Path) -> PathBuf {
         app_dir,
         &raw_zip,
         PackageForm::Archive,
-        Some(&root.join("broken-store")),
+        &root.join("broken-store"),
     )
     .unwrap()
     .path
@@ -1044,11 +1082,12 @@ fn publish_dry_run_forwards_exact_arguments_and_catalog_entry() {
 }
 
 #[test]
-fn publish_without_zip_uses_latest_dist_artifact_and_forwards_force() {
+fn publish_without_zip_uses_latest_external_artifact_and_forwards_force() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = create_app_fixture(dir.path());
     let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path());
-    let config = write_config(&dir.path().join("cfg"), Some(&release_shim), None);
+    let config_dir = dir.path().join("cfg");
+    let config = write_config(&config_dir, Some(&release_shim), None);
 
     let packed = run_cli(
         &config,
@@ -1063,11 +1102,12 @@ fn publish_without_zip_uses_latest_dist_artifact_and_forwards_force() {
     );
     assert_success(&packed);
     let dist_zip = PathBuf::from(parse_stdout_json(&packed)["path"].as_str().unwrap());
-    let protocol_dist = fixture
-        .app_dir
-        .join(".fast-window-dev-protocol")
-        .join("dist");
-    assert_eq!(dist_zip.parent().unwrap(), protocol_dist);
+    let expected_dir = config_dir.join("dist").join("ai-draw");
+    assert_eq!(
+        dist_zip.parent().unwrap(),
+        std::path::absolute(&expected_dir).unwrap()
+    );
+    assert!(!fixture.app_dir.join("dist").exists());
 
     let output = run_cli(
         &config,
@@ -1095,8 +1135,9 @@ fn publish_without_zip_uses_latest_dist_artifact_and_forwards_force() {
 fn publish_with_build_runs_eucli_run_packs_verifies_and_publishes() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = create_app_fixture(dir.path());
-    // The action writes a fresh raw ZIP outside the protocol `dist` directory,
-    // so a store package there can only come from the `--build` chain.
+    // The action writes a fresh raw ZIP outside both the application tree and
+    // the store output directory, so a store package in the output directory
+    // can only come from the `--build` chain.
     let build_artifact = dir.path().join("build-out").join("ai-draw-0.1.9.zip");
     let (run_shim, run_log) = write_build_run_shim(
         dir.path(),
@@ -1105,11 +1146,8 @@ fn publish_with_build_runs_eucli_run_packs_verifies_and_publishes() {
         &build_artifact,
     );
     let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path());
-    let config = write_config(
-        &dir.path().join("cfg"),
-        Some(&release_shim),
-        Some(&run_shim),
-    );
+    let config_dir = dir.path().join("cfg");
+    let config = write_config(&config_dir, Some(&release_shim), Some(&run_shim));
 
     let output = run_cli(
         &config,
@@ -1130,12 +1168,12 @@ fn publish_with_build_runs_eucli_run_packs_verifies_and_publishes() {
         strings(&["path", "ai-draw", "run", "ai-draw", "package", "--json"])
     );
 
-    let dist_zip = fixture
-        .app_dir
-        .join(".fast-window-dev-protocol")
+    let dist_zip = config_dir
         .join("dist")
+        .join("ai-draw")
         .join("ai-draw-0.1.9.zip");
-    assert!(dist_zip.is_file(), "--build 应把商店包写入协议产出区");
+    assert!(dist_zip.is_file(), "--build 应把商店包写入外部产出目录");
+    assert!(!fixture.app_dir.join("dist").exists());
     let sha256 = sha256_file_hex(&dist_zip).unwrap();
 
     let forwarded = read_lines(&release_args);
@@ -1157,6 +1195,249 @@ fn publish_with_build_runs_eucli_run_packs_verifies_and_publishes() {
     assert!(inspect.path().join("bin").join("ai-draw.exe").is_file());
     assert!(inspect.path().join("assets").join("icon.svg").is_file());
     assert_eq!(sha256.len(), 64);
+}
+
+#[test]
+fn pack_verify_and_publish_build_never_write_into_app_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let build_artifact = dir.path().join("build-out").join("ai-draw-0.1.9.zip");
+    let (run_shim, _run_log) = write_build_run_shim(
+        dir.path(),
+        &fixture.app_dir,
+        &fixture.raw_zip,
+        &build_artifact,
+    );
+    let (release_shim, _release_args, _entry_snapshot) = write_release_shim(dir.path());
+    let config_dir = dir.path().join("cfg");
+    let config = write_config(&config_dir, Some(&release_shim), Some(&run_shim));
+    let app_dir_text = text(&fixture.app_dir);
+    let before = snapshot_tree(&fixture.app_dir);
+
+    let packed = run_cli(
+        &config,
+        &[
+            "pack",
+            "--app-dir",
+            &app_dir_text,
+            "--input",
+            &text(&fixture.raw_zip),
+            "--json",
+        ],
+    );
+    assert_success(&packed);
+    let packed_json = parse_stdout_json(&packed);
+    let store_zip = PathBuf::from(packed_json["path"].as_str().unwrap());
+    assert_eq!(
+        store_zip.parent().unwrap(),
+        std::path::absolute(config_dir.join("dist").join("ai-draw")).unwrap()
+    );
+
+    let verified = run_cli(&config, &["verify", "--app-dir", &app_dir_text, "--json"]);
+    assert_success(&verified);
+    let verified_json = parse_stdout_json(&verified);
+    assert_eq!(verified_json["appId"], json!("ai-draw"));
+    assert_eq!(
+        verified_json["artifact"]["path"].as_str(),
+        Some(text(&store_zip).as_str())
+    );
+
+    let published = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app-dir",
+            &app_dir_text,
+            "--build",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_success(&published);
+
+    // The application source tree must be byte-for-byte untouched: no new
+    // files, no new directories (especially no `dist`), no mtime changes.
+    assert!(!fixture.app_dir.join("dist").exists());
+    assert!(!fixture
+        .app_dir
+        .join(".fast-window-dev-protocol")
+        .join("dist")
+        .exists());
+    assert_tree_unchanged(&fixture.app_dir, &before);
+}
+
+#[test]
+fn config_store_out_dir_controls_default_pack_verify_and_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let build_artifact = dir.path().join("build-out").join("ai-draw-0.1.9.zip");
+    let (run_shim, _run_log) = write_build_run_shim(
+        dir.path(),
+        &fixture.app_dir,
+        &fixture.raw_zip,
+        &build_artifact,
+    );
+    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path());
+    let config_dir = dir.path().join("cfg");
+    let config = write_config(&config_dir, Some(&release_shim), Some(&run_shim));
+    let app_dir_text = text(&fixture.app_dir);
+
+    let set = run_cli(&config, &["config", "set", "--store-out-dir", "custom-out"]);
+    assert_success(&set);
+
+    let shown = run_cli(&config, &["config", "show", "--json"]);
+    assert_success(&shown);
+    assert_eq!(
+        parse_stdout_json(&shown)["config"]["store_out_dir"],
+        json!("custom-out")
+    );
+    let shown_text = run_cli(&config, &["config", "show"]);
+    assert_success(&shown_text);
+    assert!(
+        stdout_text(&shown_text).contains("store_out_dir：custom-out"),
+        "{}",
+        stdout_text(&shown_text)
+    );
+
+    let expected_dir = std::path::absolute(config_dir.join("custom-out").join("ai-draw")).unwrap();
+    let before = snapshot_tree(&fixture.app_dir);
+
+    let packed = run_cli(
+        &config,
+        &[
+            "pack",
+            "--app-dir",
+            &app_dir_text,
+            "--input",
+            &text(&fixture.raw_zip),
+            "--json",
+        ],
+    );
+    assert_success(&packed);
+    let store_zip = PathBuf::from(parse_stdout_json(&packed)["path"].as_str().unwrap());
+    assert_eq!(store_zip.parent().unwrap(), expected_dir);
+    assert!(store_zip.is_file());
+
+    let verified = run_cli(&config, &["verify", "--app-dir", &app_dir_text, "--json"]);
+    assert_success(&verified);
+    assert_eq!(
+        parse_stdout_json(&verified)["artifact"]["path"].as_str(),
+        Some(text(&store_zip).as_str())
+    );
+
+    let published = run_cli(
+        &config,
+        &["publish", "--app-dir", &app_dir_text, "--dry-run", "--json"],
+    );
+    assert_success(&published);
+
+    let rebuilt = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app-dir",
+            &app_dir_text,
+            "--build",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_success(&rebuilt);
+
+    // Every publish forwarded an asset that lives in the configured external
+    // directory, never inside the application source tree.
+    let forwarded = read_lines(&release_args);
+    let assets: Vec<&str> = forwarded
+        .windows(2)
+        .filter(|pair| pair[0] == "--asset")
+        .map(|pair| pair[1].as_str())
+        .collect();
+    assert_eq!(assets.len(), 2, "{forwarded:?}");
+    for asset in assets {
+        assert!(
+            Path::new(asset).starts_with(&expected_dir),
+            "asset 不在外部产出目录：{asset}"
+        );
+    }
+
+    assert!(!fixture.app_dir.join("dist").exists());
+    assert!(!config_dir.join("dist").exists());
+    assert_tree_unchanged(&fixture.app_dir, &before);
+}
+
+#[test]
+fn publish_build_respects_explicit_out_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let build_artifact = dir.path().join("build-out").join("ai-draw-0.1.9.zip");
+    let (run_shim, run_log) = write_build_run_shim(
+        dir.path(),
+        &fixture.app_dir,
+        &fixture.raw_zip,
+        &build_artifact,
+    );
+    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path());
+    let config_dir = dir.path().join("cfg");
+    let config = write_config(&config_dir, Some(&release_shim), Some(&run_shim));
+    let explicit_out = dir.path().join("explicit-store");
+    let expected_asset = explicit_out.join("ai-draw-0.1.9.zip");
+
+    let output = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app",
+            "ai-draw",
+            "--build",
+            "--out-dir",
+            &text(&explicit_out),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(parse_stdout_json(&output), json!({ "ok": true }));
+
+    assert_eq!(
+        read_lines(&run_log),
+        strings(&["path", "ai-draw", "run", "ai-draw", "package", "--json"])
+    );
+    assert!(
+        expected_asset.is_file(),
+        "商店包应落盘到 --out-dir：{}",
+        expected_asset.display()
+    );
+    assert!(!config_dir.join("dist").exists());
+    assert!(!fixture.app_dir.join("dist").exists());
+
+    let forwarded = read_lines(&release_args);
+    assert_eq!(forwarded[7], "--asset");
+    assert_eq!(forwarded[8], text(&expected_asset));
+    let tail: Vec<&str> = forwarded[11..].iter().map(String::as_str).collect();
+    assert_eq!(tail, vec!["--dry-run", "--json"]);
+
+    let conflicted = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app-dir",
+            &text(&fixture.app_dir),
+            "--build",
+            "--out-dir",
+            &text(&explicit_out),
+            "--zip",
+            &text(&fixture.raw_zip),
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_exit_code(&conflicted, 2);
+    assert!(
+        stderr_text(&conflicted).contains("--out-dir")
+            || stderr_text(&conflicted).contains("--zip"),
+        "{}",
+        stderr_text(&conflicted)
+    );
 }
 
 #[test]

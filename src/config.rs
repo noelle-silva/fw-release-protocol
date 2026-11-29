@@ -22,6 +22,10 @@ pub struct FwConfig {
     /// Optional explicit `eucli-run` executable path or name.
     #[serde(default)]
     pub eucli_run_bin: Option<String>,
+    /// Optional external store package output root directory.
+    /// Relative paths resolve against the directory containing `config.toml`.
+    #[serde(default)]
+    pub store_out_dir: Option<String>,
 }
 
 impl Default for FwConfig {
@@ -30,6 +34,7 @@ impl Default for FwConfig {
             default_target: default_target(),
             eucli_release_bin: None,
             eucli_run_bin: None,
+            store_out_dir: None,
         }
     }
 }
@@ -88,6 +93,39 @@ fn validate(config: &FwConfig) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the default external store package directory for an application:
+/// - If `config.store_out_dir` is configured (non-empty): `<store_out_dir>/<app_id>`
+///   (relative paths resolve against the parent directory of `config_path`).
+/// - Otherwise: `<config_dir>/dist/<app_id>`.
+pub fn resolve_store_out_dir(
+    config_path: &Path,
+    config: &FwConfig,
+    app_id: &str,
+) -> Result<PathBuf> {
+    let config_dir = config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let root = match config.store_out_dir.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            let base = Path::new(raw);
+            if base.is_absolute() {
+                base.to_path_buf()
+            } else {
+                config_dir.join(base)
+            }
+        }
+        _ => config_dir.join("dist"),
+    };
+    let candidate = root.join(app_id);
+    std::path::absolute(&candidate).map_err(|error| {
+        FwReleaseError::io(
+            format!("解析商店包产出目录失败：{}", candidate.display()),
+            error,
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +138,7 @@ mod tests {
         assert_eq!(config.default_target, "fast-window");
         assert!(config.eucli_release_bin.is_none());
         assert!(config.eucli_run_bin.is_none());
+        assert!(config.store_out_dir.is_none());
     }
 
     #[test]
@@ -110,11 +149,46 @@ mod tests {
             default_target: "staging".to_string(),
             eucli_release_bin: Some("C:/tools/eucli-release.cmd".to_string()),
             eucli_run_bin: Some("eucli-run".to_string()),
+            store_out_dir: Some("store-packages".to_string()),
         };
 
         save_config(&path, &config).unwrap();
         assert!(path.is_file());
         assert_eq!(load_config(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn default_store_out_dir_sits_under_config_dist() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let resolved =
+            resolve_store_out_dir(&config_path, &FwConfig::default(), "ai-draw").unwrap();
+        assert_eq!(resolved, dir.path().join("dist").join("ai-draw"));
+    }
+
+    #[test]
+    fn relative_store_out_dir_resolves_against_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let config = FwConfig {
+            store_out_dir: Some(" store-packages ".to_string()),
+            ..FwConfig::default()
+        };
+        let resolved = resolve_store_out_dir(&config_path, &config, "ai-draw").unwrap();
+        assert_eq!(resolved, dir.path().join("store-packages").join("ai-draw"));
+    }
+
+    #[test]
+    fn absolute_store_out_dir_is_used_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let external = dir.path().join("external-store");
+        let config = FwConfig {
+            store_out_dir: Some(external.to_string_lossy().into_owned()),
+            ..FwConfig::default()
+        };
+        let resolved = resolve_store_out_dir(&config_path, &config, "ai-draw").unwrap();
+        assert_eq!(resolved, external.join("ai-draw"));
     }
 
     #[test]
@@ -136,8 +210,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let config = FwConfig {
             default_target: "   ".to_string(),
-            eucli_release_bin: None,
-            eucli_run_bin: None,
+            ..FwConfig::default()
         };
 
         let save_error = save_config(&path, &config).unwrap_err();

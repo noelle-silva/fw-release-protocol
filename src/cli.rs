@@ -123,6 +123,9 @@ struct ConfigSetArgs {
     /// 设置 eucli-run 可执行文件（传空字符串清除）
     #[arg(long = "eucli-run-bin", value_name = "PATH")]
     eucli_run_bin: Option<String>,
+    /// 设置商店包外部输出根目录（传空字符串清除）
+    #[arg(long = "store-out-dir", value_name = "DIR")]
+    store_out_dir: Option<String>,
 }
 
 /// Mutually exclusive application addressing shared by pack / verify / publish.
@@ -151,7 +154,7 @@ struct PackArgs {
     /// 商店包形态
     #[arg(long, value_enum, default_value_t = PackageFormArg::Archive)]
     form: PackageFormArg,
-    /// 产出目录（默认 <协议目录>/dist）
+    /// 产出目录（默认取配置的 store_out_dir/<app_id> 或 <配置目录>/dist/<app_id>；相对路径按当前目录解析）
     #[arg(long = "out-dir", value_name = "DIR")]
     out_dir: Option<PathBuf>,
     /// 以 JSON 输出
@@ -163,7 +166,7 @@ struct PackArgs {
 struct VerifyArgs {
     #[command(flatten)]
     source: AppSourceArgs,
-    /// 待校验的商店包（默认取协议目录产出区最新成品）
+    /// 待校验的商店包（默认取外部商店包产出目录最新成品）
     #[arg(long, value_name = "ZIP")]
     zip: Option<PathBuf>,
     /// 本地商店目录 JSON，用于比对条目
@@ -178,12 +181,15 @@ struct VerifyArgs {
 struct PublishArgs {
     #[command(flatten)]
     source: AppSourceArgs,
-    /// 待发布商店包（默认取协议目录产出区最新成品）
+    /// 待发布商店包（默认取外部商店包产出目录最新成品）
     #[arg(long, value_name = "ZIP")]
     zip: Option<PathBuf>,
     /// 发布前先调用 eucli-run 执行打包动作并封装商店包（与 --zip 互斥）
     #[arg(long, conflicts_with = "zip")]
     build: bool,
+    /// 配合 --build 指定商店包产出目录（默认取外部产出目录，与 --zip 互斥）
+    #[arg(long = "out-dir", value_name = "DIR", conflicts_with = "zip")]
+    out_dir: Option<PathBuf>,
     /// 配合 --build 使用的 eucli-run 动作名（默认 package）
     #[arg(
         long = "build-action",
@@ -296,6 +302,12 @@ impl Session {
         self.config.eucli_release_bin.clone().unwrap_or_default()
     }
 
+    /// Default external store package directory `<store_out_dir>/<app_id>`
+    /// (or `<config_dir>/dist/<app_id>` when no override is configured).
+    fn default_store_out_dir(&self, app_id: &str) -> Result<PathBuf> {
+        config::resolve_store_out_dir(&self.config_path, &self.config, app_id)
+    }
+
     fn resolve_app_dir(&self, source: &AppSourceArgs) -> Result<PathBuf> {
         if let Some(app_dir) = &source.app_dir {
             return Ok(app_dir.clone());
@@ -345,6 +357,11 @@ fn run_config(session: &Session, action: ConfigAction) -> Result<i32> {
                     "eucli_run_bin：{}",
                     or_unset(session.config.eucli_run_bin.as_deref())
                 );
+                let _ = writeln!(
+                    out,
+                    "store_out_dir：{}",
+                    or_unset(session.config.store_out_dir.as_deref())
+                );
                 print_text(out.trim_end())?;
             }
             Ok(0)
@@ -360,6 +377,9 @@ fn run_config(session: &Session, action: ConfigAction) -> Result<i32> {
             if let Some(value) = &args.eucli_run_bin {
                 config.eucli_run_bin = optional_trimmed(value);
             }
+            if let Some(value) = &args.store_out_dir {
+                config.store_out_dir = optional_trimmed(value);
+            }
             config::save_config(&session.config_path, &config)?;
             print_text(&format!("已写入配置：{}", session.config_path.display()))?;
             Ok(0)
@@ -369,12 +389,13 @@ fn run_config(session: &Session, action: ConfigAction) -> Result<i32> {
 
 fn run_pack(session: &Session, args: &PackArgs) -> Result<i32> {
     let app_dir = session.resolve_app_dir(&args.source)?;
-    let result = packager::pack_store_package(
-        &app_dir,
-        &args.input,
-        args.form.into(),
-        args.out_dir.as_deref(),
-    )?;
+    let protocol_dir = manifest::locate_protocol_dir(&app_dir)?;
+    let facts = manifest::load_manifest_facts(&protocol_dir)?;
+    let out_dir = match &args.out_dir {
+        Some(dir) => dir.clone(),
+        None => session.default_store_out_dir(&facts.id)?,
+    };
+    let result = packager::pack_store_package(&app_dir, &args.input, args.form.into(), &out_dir)?;
     if args.json {
         print_json(&result)?;
     } else {
@@ -393,8 +414,15 @@ fn run_pack(session: &Session, args: &PackArgs) -> Result<i32> {
 
 fn run_verify(session: &Session, args: &VerifyArgs) -> Result<i32> {
     let app_dir = session.resolve_app_dir(&args.source)?;
-    let result =
-        verify::verify_store_package(&app_dir, args.zip.as_deref(), args.catalog.as_deref())?;
+    let zip_path = match &args.zip {
+        Some(path) => path.clone(),
+        None => {
+            let protocol_dir = manifest::locate_protocol_dir(&app_dir)?;
+            let facts = manifest::load_manifest_facts(&protocol_dir)?;
+            verify::latest_artifact_in_dir(&session.default_store_out_dir(&facts.id)?)?
+        }
+    };
+    let result = verify::verify_store_package(&app_dir, &zip_path, args.catalog.as_deref())?;
     if args.json {
         print_json(&result)?;
     } else {
@@ -432,8 +460,8 @@ fn run_publish(session: &Session, args: &PublishArgs) -> Result<i32> {
     let version = common::read_version(&app_dir, &facts.version_source)?;
     let icon = common::build_catalog_icon(&app_dir, &facts.icon)?;
 
-    let zip_path = resolve_publish_artifact(session, args, &app_dir, &protocol_dir, &facts)?;
-    let verified = verify::verify_store_package(&app_dir, Some(&zip_path), None)?;
+    let zip_path = resolve_publish_artifact(session, args, &app_dir, &facts)?;
+    let verified = verify::verify_store_package(&app_dir, &zip_path, None)?;
 
     let entry = catalog::build_fw_catalog_entry(&facts, &version, &icon);
     let entry_file = write_entry_temp_file(&entry)?;
@@ -479,19 +507,19 @@ fn run_publish(session: &Session, args: &PublishArgs) -> Result<i32> {
 ///
 /// `--build` drives the whole chain: `eucli-run run <id> <action> --json`
 /// produces the raw ZIP, which is then wrapped into a store package under the
-/// protocol `dist` directory. Without `--build` the explicit `--zip` or the
-/// newest artifact in `dist` is used unchanged.
+/// external store output directory (`--out-dir` or the configured default).
+/// Without `--build` the explicit `--zip` or the newest artifact in that same
+/// external directory is used unchanged.
 fn resolve_publish_artifact(
     session: &Session,
     args: &PublishArgs,
     app_dir: &Path,
-    protocol_dir: &Path,
     facts: &manifest::ManifestFacts,
 ) -> Result<PathBuf> {
     if !args.build {
         return match &args.zip {
             Some(path) => Ok(path.clone()),
-            None => verify::latest_artifact_in_dist(protocol_dir),
+            None => verify::latest_artifact_in_dir(&session.default_store_out_dir(&facts.id)?),
         };
     }
     let build_action = args.build_action.trim();
@@ -509,7 +537,11 @@ fn resolve_publish_artifact(
         session.eucli_run_registry.as_deref(),
     )?;
     let raw_zip = runner::extract_artifact_path(&receipt, app_dir)?;
-    let packed = packager::pack_store_package(app_dir, &raw_zip, PackageForm::Archive, None)?;
+    let out_dir = match &args.out_dir {
+        Some(dir) => dir.clone(),
+        None => session.default_store_out_dir(&facts.id)?,
+    };
+    let packed = packager::pack_store_package(app_dir, &raw_zip, PackageForm::Archive, &out_dir)?;
     Ok(packed.path)
 }
 
