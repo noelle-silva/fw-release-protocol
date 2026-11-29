@@ -197,6 +197,14 @@ struct PublishArgs {
         value_name = "ACTION"
     )]
     build_action: String,
+    /// 配合 --build 在发布结束后调用的 eucli-run 收尾动作名（默认 package-cleanup；应用未声明则跳过，传空串禁用）
+    #[arg(
+        long = "cleanup-action",
+        default_value = "package-cleanup",
+        value_name = "ACTION",
+        conflicts_with = "zip"
+    )]
+    cleanup_action: String,
     /// 覆盖已存在的发布
     #[arg(long)]
     force: bool,
@@ -457,13 +465,87 @@ fn run_publish(session: &Session, args: &PublishArgs) -> Result<i32> {
     let app_dir = session.resolve_app_dir(&args.source)?;
     let protocol_dir = manifest::locate_protocol_dir(&app_dir)?;
     let facts = manifest::load_manifest_facts(&protocol_dir)?;
-    let version = common::read_version(&app_dir, &facts.version_source)?;
-    let icon = common::build_catalog_icon(&app_dir, &facts.icon)?;
 
-    let zip_path = resolve_publish_artifact(session, args, &app_dir, &facts)?;
-    let verified = verify::verify_store_package(&app_dir, &zip_path, None)?;
+    if !args.build {
+        let zip_path = resolve_publish_artifact(session, args, &facts)?;
+        return publish_store_package(session, args, &app_dir, &facts, &zip_path);
+    }
 
-    let entry = catalog::build_fw_catalog_entry(&facts, &version, &icon);
+    let build_action = args.build_action.trim();
+    if build_action.is_empty() {
+        return Err(FwReleaseError::Validation(
+            "--build-action 不能为空".to_string(),
+        ));
+    }
+    // `--app` names the eucli-run repository; `--app-dir` falls back to the
+    // manifest id so the build always targets the app being published.
+    let repo_id = args.source.app.as_deref().unwrap_or(&facts.id);
+    let receipt = session.run_client().run_action_json(
+        repo_id,
+        build_action,
+        session.eucli_run_registry.as_deref(),
+    )?;
+    let cleanup_branch = runner::extract_optional_artifact_field(&receipt, "branch");
+
+    // Everything after a successful build is best-effort wrapped so the
+    // application's cleanup action still runs when publishing fails midway.
+    let main_result = (|| -> Result<i32> {
+        let raw_zip = runner::extract_artifact_path(&receipt, &app_dir)?;
+        let out_dir = match &args.out_dir {
+            Some(dir) => dir.clone(),
+            None => session.default_store_out_dir(&facts.id)?,
+        };
+        let packed =
+            packager::pack_store_package(&app_dir, &raw_zip, PackageForm::Archive, &out_dir)?;
+        publish_store_package(session, args, &app_dir, &facts, &packed.path)
+    })();
+
+    let cleanup_action = args.cleanup_action.trim();
+    match main_result {
+        Ok(code) => {
+            run_publish_cleanup(session, repo_id, cleanup_action, cleanup_branch.as_deref())?;
+            Ok(code)
+        }
+        Err(main_err) => {
+            if let Err(cleanup_err) =
+                run_publish_cleanup(session, repo_id, cleanup_action, cleanup_branch.as_deref())
+            {
+                eprintln!("警告：发布失败后的收尾动作执行失败：{cleanup_err}");
+            }
+            Err(main_err)
+        }
+    }
+}
+
+/// Resolve the store package to publish when `--build` is not used.
+///
+/// Uses the explicit `--zip` or the newest artifact in the external store
+/// output directory.
+fn resolve_publish_artifact(
+    session: &Session,
+    args: &PublishArgs,
+    facts: &manifest::ManifestFacts,
+) -> Result<PathBuf> {
+    match &args.zip {
+        Some(path) => Ok(path.clone()),
+        None => verify::latest_artifact_in_dir(&session.default_store_out_dir(&facts.id)?),
+    }
+}
+
+/// Verify an existing store package offline, then upload it through
+/// `eucli-release` and print the protocol summary.
+fn publish_store_package(
+    session: &Session,
+    args: &PublishArgs,
+    app_dir: &Path,
+    facts: &manifest::ManifestFacts,
+    zip_path: &Path,
+) -> Result<i32> {
+    let version = common::read_version(app_dir, &facts.version_source)?;
+    let icon = common::build_catalog_icon(app_dir, &facts.icon)?;
+    let verified = verify::verify_store_package(app_dir, zip_path, None)?;
+
+    let entry = catalog::build_fw_catalog_entry(facts, &version, &icon);
     let entry_file = write_entry_temp_file(&entry)?;
 
     let request = ReleasePublishRequest {
@@ -503,46 +585,34 @@ fn run_publish(session: &Session, args: &PublishArgs) -> Result<i32> {
     Ok(0)
 }
 
-/// Resolve the store package to publish.
+/// Run the optional cleanup action declared by the application after a
+/// `--build` publish, regardless of the publish outcome.
 ///
-/// `--build` drives the whole chain: `eucli-run run <id> <action> --json`
-/// produces the raw ZIP, which is then wrapped into a store package under the
-/// external store output directory (`--out-dir` or the configured default).
-/// Without `--build` the explicit `--zip` or the newest artifact in that same
-/// external directory is used unchanged.
-fn resolve_publish_artifact(
+/// An empty action disables cleanup; an application that does not declare the
+/// action is skipped silently so plain repositories keep working unchanged.
+fn run_publish_cleanup(
     session: &Session,
-    args: &PublishArgs,
-    app_dir: &Path,
-    facts: &manifest::ManifestFacts,
-) -> Result<PathBuf> {
-    if !args.build {
-        return match &args.zip {
-            Some(path) => Ok(path.clone()),
-            None => verify::latest_artifact_in_dir(&session.default_store_out_dir(&facts.id)?),
-        };
+    repo_id: &str,
+    cleanup_action: &str,
+    cleanup_branch: Option<&str>,
+) -> Result<()> {
+    if cleanup_action.is_empty() {
+        return Ok(());
     }
-    let build_action = args.build_action.trim();
-    if build_action.is_empty() {
-        return Err(FwReleaseError::Validation(
-            "--build-action 不能为空".to_string(),
-        ));
+    let actions = session
+        .run_client()
+        .list_actions_json(repo_id, session.eucli_run_registry.as_deref())?;
+    if !runner::has_action(&actions, cleanup_action) {
+        return Ok(());
     }
-    // `--app` names the eucli-run repository; `--app-dir` falls back to the
-    // manifest id so the build always targets the app being published.
-    let repo_id = args.source.app.as_deref().unwrap_or(&facts.id);
-    let receipt = session.run_client().run_action_json(
+    let extra_args: Vec<String> = cleanup_branch.map(str::to_string).into_iter().collect();
+    session.run_client().run_action_json_with_args(
         repo_id,
-        build_action,
+        cleanup_action,
+        &extra_args,
         session.eucli_run_registry.as_deref(),
     )?;
-    let raw_zip = runner::extract_artifact_path(&receipt, app_dir)?;
-    let out_dir = match &args.out_dir {
-        Some(dir) => dir.clone(),
-        None => session.default_store_out_dir(&facts.id)?,
-    };
-    let packed = packager::pack_store_package(app_dir, &raw_zip, PackageForm::Archive, &out_dir)?;
-    Ok(packed.path)
+    Ok(())
 }
 
 fn run_unpublish(session: &Session, args: &UnpublishArgs) -> Result<i32> {

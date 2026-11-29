@@ -77,6 +77,34 @@ fn read_lines(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Read a mock log where every CLI invocation writes one argument per line and
+/// terminates the call with a blank line.
+fn read_calls(path: &Path) -> Vec<Vec<String>> {
+    let mut calls = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for line in read_lines(path) {
+        if line.is_empty() {
+            if !current.is_empty() {
+                calls.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        calls.push(current);
+    }
+    calls
+}
+
+/// Shared append-only log both mock CLIs write one line per invocation to, so
+/// tests can assert cross-tool ordering.
+const CALL_TIMELINE: &str = "calls.timeline";
+
+fn timeline_log(dir: &Path) -> PathBuf {
+    dir.join(CALL_TIMELINE)
+}
+
 fn write_config(dir: &Path, release_bin: Option<&Path>, run_bin: Option<&Path>) -> PathBuf {
     let path = dir.join("config.toml");
     let config = FwConfig {
@@ -191,35 +219,93 @@ fn write_stdout_shim(
     path
 }
 
+/// Action name the mock `eucli-run` uses for the `--build` action.
+const BUILD_ACTION: &str = "package";
+
+/// Action name the mock `eucli-run` declares for the publish cleanup hook.
+const CLEANUP_ACTION: &str = "package-cleanup";
+
 /// Write a mock `eucli-release` that logs its arguments, snapshots the file
-/// passed to `--entry` while it is still alive, and prints `{"ok":true}`.
+/// passed to `--entry` while it is still alive, records the call on the shared
+/// timeline and exits with `exit_code` (0 = success, printing `{"ok":true}`).
 ///
 /// Returns `(shim, argument_log, entry_snapshot)`.
 #[cfg(windows)]
-fn write_release_shim(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+fn write_release_shim(dir: &Path, exit_code: u8) -> (PathBuf, PathBuf, PathBuf) {
     let shim = dir.join("mock-eucli-release.cmd");
     let log = dir.join("release.args");
     let capture = dir.join("release-entry.json");
+    let timeline = timeline_log(dir);
     let content = format!(
-        "@echo off\r\nsetlocal\r\nset \"ENTRY=\"\r\n:collect\r\nif \"%~1\"==\"\" goto collected\r\n>>\"{log}\" echo %~1\r\nif \"%~1\"==\"--entry\" set \"ENTRY=%~2\"\r\nshift\r\ngoto collect\r\n:collected\r\nif defined ENTRY copy /y \"%ENTRY%\" \"{capture}\" >nul\r\necho {{\"ok\":true}}\r\n",
+        concat!(
+            "@echo off\r\n",
+            "setlocal\r\n",
+            "set \"ENTRY=\"\r\n",
+            "set \"MODE=\"\r\n",
+            ":collect\r\n",
+            "if \"%~1\"==\"\" goto collected\r\n",
+            ">>\"{log}\" echo %~1\r\n",
+            "if \"%~1\"==\"--entry\" set \"ENTRY=%~2\"\r\n",
+            "if \"%MODE%\"==\"\" if \"%~1\"==\"publish\" set \"MODE=publish\"\r\n",
+            "if \"%MODE%\"==\"\" if \"%~1\"==\"unpublish\" set \"MODE=unpublish\"\r\n",
+            "shift\r\n",
+            "goto collect\r\n",
+            ":collected\r\n",
+            "if defined ENTRY copy /y \"%ENTRY%\" \"{capture}\" >nul\r\n",
+            ">>\"{timeline}\" echo release:%MODE%\r\n",
+            "if {exit_code} neq 0 goto failed\r\n",
+            "echo {{\"ok\":true}}\r\n",
+            "exit /b 0\r\n",
+            ":failed\r\n",
+            "echo {{\"ok\":false,\"error\":\"release-upload-broke\"}}\r\n",
+            "exit /b {exit_code}\r\n",
+        ),
         log = log.display(),
         capture = capture.display(),
+        timeline = timeline.display(),
+        exit_code = exit_code,
     );
     fs::write(&shim, content).unwrap();
     (shim, log, capture)
 }
 
 #[cfg(unix)]
-fn write_release_shim(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+fn write_release_shim(dir: &Path, exit_code: u8) -> (PathBuf, PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
 
     let shim = dir.join("mock-eucli-release.sh");
     let log = dir.join("release.args");
     let capture = dir.join("release-entry.json");
+    let timeline = timeline_log(dir);
     let content = format!(
-        "#!/bin/sh\nentry=\"\"\nprevious=\"\"\nfor argument in \"$@\"; do\n  printf '%s\\n' \"$argument\" >> \"{log}\"\n  if [ \"$previous\" = \"--entry\" ]; then entry=\"$argument\"; fi\n  previous=\"$argument\"\ndone\nif [ -n \"$entry\" ]; then cp \"$entry\" \"{capture}\"; fi\nprintf '%s\\n' '{{\"ok\":true}}'\n",
+        concat!(
+            "#!/bin/sh\n",
+            "entry=\"\"\n",
+            "previous=\"\"\n",
+            "mode=\"\"\n",
+            "for argument in \"$@\"; do\n",
+            "  printf '%s\\n' \"$argument\" >> \"{log}\"\n",
+            "  if [ \"$previous\" = \"--entry\" ]; then entry=\"$argument\"; fi\n",
+            "  if [ -z \"$mode\" ]; then\n",
+            "    case \"$argument\" in\n",
+            "      publish) mode=publish ;;\n",
+            "      unpublish) mode=unpublish ;;\n",
+            "    esac\n",
+            "  fi\n",
+            "  previous=\"$argument\"\n",
+            "done\n",
+            "if [ -n \"$entry\" ]; then cp \"$entry\" \"{capture}\"; fi\n",
+            "printf 'release:%s\\n' \"$mode\" >> \"{timeline}\"\n",
+            "if [ {exit_code} -ne 0 ]; then\n",
+            "  printf '%s\\n' '{{\"ok\":false,\"error\":\"release-upload-broke\"}}'\n",
+            "  exit {exit_code}\n",
+            "fi\n",
+            "printf '%s\\n' '{{\"ok\":true}}'\n",
+        ),
         log = log.display(),
         capture = capture.display(),
+        timeline = timeline.display(),
+        exit_code = exit_code,
     );
     fs::write(&shim, content).unwrap();
     let mut permissions = fs::metadata(&shim).unwrap().permissions();
@@ -228,102 +314,181 @@ fn write_release_shim(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     (shim, log, capture)
 }
 
-/// Write a mock `eucli-run` that answers both delegated call shapes:
+/// Configuration of the mock `eucli-run` shim.
+struct RunShimSpec<'a> {
+    /// Directory printed by `path <id>`.
+    app_dir: &'a Path,
+    /// Raw build ZIP copied to `artifact_path` by the build action.
+    template_zip: &'a Path,
+    /// Where the mock build action writes its output.
+    artifact_path: &'a Path,
+    /// Optional `data.artifact.branch` included in the build receipt.
+    branch: Option<&'a str>,
+    /// Action names declared by `actions <id> --json`.
+    declared_actions: &'a [&'a str],
+    /// Exit code the cleanup action returns (0 = success).
+    cleanup_exit_code: u8,
+}
+
+/// Write a mock `eucli-run` that answers every delegated call shape:
 ///
-/// * `path <id>` prints `app_dir`;
-/// * `run <id> <action> --json` copies `template_zip` to `artifact_path`
-///   (simulating a build writing its output now) and prints a success receipt.
+/// * `path <id>` prints `spec.app_dir`;
+/// * `actions <id> --json` prints the declared action array;
+/// * `run <id> <package> --json` copies `spec.template_zip` to
+///   `spec.artifact_path` (simulating a build writing its output now) and
+///   prints a success receipt carrying the optional branch;
+/// * `run <id> <cleanup> --json ...` exits with `spec.cleanup_exit_code`.
 ///
-/// Every argument is logged, one per line, to `<dir>/build-run.args`.
+/// Every argument is logged, one per line, to `<dir>/build-run.args` with a
+/// blank line terminating each call; each call also lands on the shared
+/// cross-tool timeline.
 #[cfg(windows)]
-fn write_build_run_shim(
-    dir: &Path,
-    app_dir: &Path,
-    template_zip: &Path,
-    artifact_path: &Path,
-) -> (PathBuf, PathBuf) {
+fn write_run_shim(dir: &Path, spec: &RunShimSpec<'_>) -> (PathBuf, PathBuf) {
     let shim = dir.join("mock-eucli-run-build.cmd");
     let log = dir.join("build-run.args");
-    let artifact_dir = artifact_path.parent().unwrap();
-    let receipt = receipt_json(artifact_path);
+    let timeline = timeline_log(dir);
+    let artifact_dir = spec.artifact_path.parent().unwrap();
+    let receipt = receipt_json(spec.artifact_path, spec.branch);
+    let actions = actions_json(spec.declared_actions);
     let content = format!(
         concat!(
             "@echo off\r\n",
             "setlocal\r\n",
             "set \"MODE=\"\r\n",
+            "set \"RUN_TOKENS=0\"\r\n",
+            "set \"RUN_ACTION=\"\r\n",
             ":loop\r\n",
             "if \"%~1\"==\"\" goto dispatch\r\n",
             ">>\"{log}\" echo %~1\r\n",
             "if \"%MODE%\"==\"\" if \"%~1\"==\"path\" set \"MODE=path\"\r\n",
             "if \"%MODE%\"==\"\" if \"%~1\"==\"run\" set \"MODE=run\"\r\n",
+            "if \"%MODE%\"==\"\" if \"%~1\"==\"actions\" set \"MODE=actions\"\r\n",
+            "if \"%MODE%\"==\"run\" set /a RUN_TOKENS+=1\r\n",
+            "if \"%MODE%\"==\"run\" if \"%RUN_TOKENS%\"==\"3\" set \"RUN_ACTION=%~1\"\r\n",
             "shift\r\n",
             "goto loop\r\n",
             ":dispatch\r\n",
+            ">>\"{log}\" echo.\r\n",
             "if \"%MODE%\"==\"path\" goto do_path\r\n",
             "if \"%MODE%\"==\"run\" goto do_run\r\n",
+            "if \"%MODE%\"==\"actions\" goto do_actions\r\n",
             "exit /b 1\r\n",
             ":do_path\r\n",
+            ">>\"{timeline}\" echo run:path\r\n",
             "echo {app_dir}\r\n",
             "exit /b 0\r\n",
+            ":do_actions\r\n",
+            ">>\"{timeline}\" echo run:actions\r\n",
+            "echo {actions}\r\n",
+            "exit /b 0\r\n",
             ":do_run\r\n",
+            ">>\"{timeline}\" echo run:run:%RUN_ACTION%\r\n",
+            "if \"%RUN_ACTION%\"==\"{build_action}\" goto do_build\r\n",
+            "if \"%RUN_ACTION%\"==\"{cleanup_action}\" goto do_cleanup\r\n",
+            "echo {{\"status\":\"succeeded\",\"exitCode\":0,\"error\":\"\"}}\r\n",
+            "exit /b 0\r\n",
+            ":do_build\r\n",
             "if not exist \"{artifact_dir}\" mkdir \"{artifact_dir}\"\r\n",
             "copy /y \"{template}\" \"{artifact}\" >nul\r\n",
             "echo {receipt}\r\n",
             "exit /b 0\r\n",
+            ":do_cleanup\r\n",
+            "if {cleanup_exit}==0 goto do_cleanup_ok\r\n",
+            "echo {{\"status\":\"failed\",\"exitCode\":{cleanup_exit},\"error\":\"cleanup-broke\"}}\r\n",
+            "exit /b {cleanup_exit}\r\n",
+            ":do_cleanup_ok\r\n",
+            "echo {{\"status\":\"succeeded\",\"exitCode\":0,\"error\":\"\"}}\r\n",
+            "exit /b 0\r\n",
         ),
         log = log.display(),
-        app_dir = app_dir.display(),
+        timeline = timeline.display(),
+        app_dir = spec.app_dir.display(),
+        actions = actions,
+        build_action = BUILD_ACTION,
+        cleanup_action = CLEANUP_ACTION,
         artifact_dir = artifact_dir.display(),
-        template = template_zip.display(),
-        artifact = artifact_path.display(),
+        template = spec.template_zip.display(),
+        artifact = spec.artifact_path.display(),
         receipt = receipt,
+        cleanup_exit = spec.cleanup_exit_code,
     );
     fs::write(&shim, content).unwrap();
     (shim, log)
 }
 
 #[cfg(unix)]
-fn write_build_run_shim(
-    dir: &Path,
-    app_dir: &Path,
-    template_zip: &Path,
-    artifact_path: &Path,
-) -> (PathBuf, PathBuf) {
+fn write_run_shim(dir: &Path, spec: &RunShimSpec<'_>) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
 
     let shim = dir.join("mock-eucli-run-build.sh");
     let log = dir.join("build-run.args");
-    let artifact_dir = artifact_path.parent().unwrap();
-    let receipt = receipt_json(artifact_path);
+    let timeline = timeline_log(dir);
+    let artifact_dir = spec.artifact_path.parent().unwrap();
+    let receipt = receipt_json(spec.artifact_path, spec.branch);
+    let actions = actions_json(spec.declared_actions);
     let content = format!(
         concat!(
             "#!/bin/sh\n",
             "mode=\"\"\n",
+            "run_tokens=0\n",
+            "run_action=\"\"\n",
             "for argument in \"$@\"; do\n",
             "  printf '%s\\n' \"$argument\" >> \"{log}\"\n",
+            "  if [ -z \"$mode\" ]; then\n",
+            "    case \"$argument\" in\n",
+            "      path) mode=path ;;\n",
+            "      run) mode=run; run_tokens=1 ;;\n",
+            "      actions) mode=actions ;;\n",
+            "    esac\n",
+            "  elif [ \"$mode\" = \"run\" ]; then\n",
+            "    run_tokens=$((run_tokens + 1))\n",
+            "    if [ \"$run_tokens\" -eq 3 ]; then run_action=\"$argument\"; fi\n",
+            "  fi\n",
             "done\n",
-            "for argument in \"$@\"; do\n",
-            "  case \"$argument\" in\n",
-            "    path) [ -z \"$mode\" ] && mode=path ;;\n",
-            "    run) [ -z \"$mode\" ] && mode=run ;;\n",
-            "  esac\n",
-            "done\n",
+            "printf '\\n' >> \"{log}\"\n",
             "case \"$mode\" in\n",
-            "  path) printf '%s\\n' '{app_dir}' ;;\n",
+            "  path)\n",
+            "    printf '%s\\n' 'run:path' >> \"{timeline}\"\n",
+            "    printf '%s\\n' '{app_dir}'\n",
+            "    ;;\n",
+            "  actions)\n",
+            "    printf '%s\\n' 'run:actions' >> \"{timeline}\"\n",
+            "    printf '%s\\n' '{actions}'\n",
+            "    ;;\n",
             "  run)\n",
-            "    mkdir -p '{artifact_dir}'\n",
-            "    cp '{template}' '{artifact}'\n",
-            "    printf '%s\\n' '{receipt}'\n",
+            "    printf 'run:run:%s\\n' \"$run_action\" >> \"{timeline}\"\n",
+            "    case \"$run_action\" in\n",
+            "      {build_action})\n",
+            "        mkdir -p '{artifact_dir}'\n",
+            "        cp '{template}' '{artifact}'\n",
+            "        printf '%s\\n' '{receipt}'\n",
+            "        ;;\n",
+            "      {cleanup_action})\n",
+            "        if [ {cleanup_exit} -ne 0 ]; then\n",
+            "          printf '%s\\n' '{{\"status\":\"failed\",\"exitCode\":{cleanup_exit},\"error\":\"cleanup-broke\"}}'\n",
+            "          exit {cleanup_exit}\n",
+            "        fi\n",
+            "        printf '%s\\n' '{{\"status\":\"succeeded\",\"exitCode\":0,\"error\":\"\"}}'\n",
+            "        ;;\n",
+            "      *)\n",
+            "        printf '%s\\n' '{{\"status\":\"succeeded\",\"exitCode\":0,\"error\":\"\"}}'\n",
+            "        ;;\n",
+            "    esac\n",
             "    ;;\n",
             "  *) exit 1 ;;\n",
             "esac\n",
         ),
         log = log.display(),
-        app_dir = app_dir.display(),
+        timeline = timeline.display(),
+        app_dir = spec.app_dir.display(),
+        actions = actions,
+        build_action = BUILD_ACTION,
+        cleanup_action = CLEANUP_ACTION,
         artifact_dir = artifact_dir.display(),
-        template = template_zip.display(),
-        artifact = artifact_path.display(),
+        template = spec.template_zip.display(),
+        artifact = spec.artifact_path.display(),
         receipt = receipt,
+        cleanup_exit = spec.cleanup_exit_code,
     );
     fs::write(&shim, content).unwrap();
     let mut permissions = fs::metadata(&shim).unwrap().permissions();
@@ -332,24 +497,38 @@ fn write_build_run_shim(
     (shim, log)
 }
 
-/// A standard `eucli-run run --json` success receipt naming `artifact_path`.
-fn receipt_json(artifact_path: &Path) -> String {
+/// A standard `eucli-run run --json` success receipt naming `artifact_path`
+/// with an optional `data.artifact.branch`.
+fn receipt_json(artifact_path: &Path, branch: Option<&str>) -> String {
     // Forward slashes keep the JSON free of escapes on every platform; both
     // Windows and Unix accept them in paths.
     let artifact = text(artifact_path).replace('\\', "/");
+    let mut artifact_json = json!({ "path": artifact });
+    if let Some(branch) = branch {
+        artifact_json["branch"] = json!(branch);
+    }
     json!({
         "contractVersion": 1,
         "repo": "ai-draw",
-        "action": "package",
+        "action": BUILD_ACTION,
         "status": "succeeded",
         "exitCode": 0,
         "error": "",
         "data": {
             "result": { "zipName": "ai-draw-0.1.9.zip" },
-            "artifact": { "path": artifact }
+            "artifact": artifact_json
         }
     })
     .to_string()
+}
+
+/// The `actions <id> --json` payload declaring `names`.
+fn actions_json(names: &[&str]) -> String {
+    let actions: Vec<Value> = names
+        .iter()
+        .map(|name| json!({ "name": name, "command": format!("run-{name}") }))
+        .collect();
+    Value::Array(actions).to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -419,6 +598,36 @@ fn build_store_zip(fixture: &AppFixture, out_dir: &Path) -> PathBuf {
     )
     .unwrap()
     .path
+}
+
+/// Wire a `publish --build` cleanup scenario: a mock `eucli-run` declaring
+/// `declared_actions` (with an optional build-receipt branch and a configurable
+/// cleanup exit code) plus a mock `eucli-release` with `release_exit_code`.
+///
+/// Returns `(config, run_log, release_args)`.
+fn write_cleanup_scenario(
+    dir: &Path,
+    fixture: &AppFixture,
+    branch: Option<&str>,
+    declared_actions: &[&str],
+    release_exit_code: u8,
+    cleanup_exit_code: u8,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let build_artifact = dir.join("build-out").join("ai-draw-0.1.9.zip");
+    let (run_shim, run_log) = write_run_shim(
+        dir,
+        &RunShimSpec {
+            app_dir: &fixture.app_dir,
+            template_zip: &fixture.raw_zip,
+            artifact_path: &build_artifact,
+            branch,
+            declared_actions,
+            cleanup_exit_code,
+        },
+    );
+    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir, release_exit_code);
+    let config = write_config(&dir.join("cfg"), Some(&release_shim), Some(&run_shim));
+    (config, run_log, release_args)
 }
 
 /// A store package whose payload deliberately lacks the Windows executable.
@@ -965,7 +1174,7 @@ fn check_deps_scans_registered_apps_through_eucli_run_shim() {
 fn publish_verifies_offline_before_calling_eucli_release() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = create_app_fixture(dir.path());
-    let (release_shim, release_args, entry_snapshot) = write_release_shim(dir.path());
+    let (release_shim, release_args, entry_snapshot) = write_release_shim(dir.path(), 0);
     let config = write_config(&dir.path().join("cfg"), Some(&release_shim), None);
     let broken_zip = build_broken_store_zip(dir.path(), &fixture.app_dir);
 
@@ -998,7 +1207,7 @@ fn publish_dry_run_forwards_exact_arguments_and_catalog_entry() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = create_app_fixture(dir.path());
     let store_zip = build_store_zip(&fixture, &dir.path().join("store"));
-    let (release_shim, release_args, entry_snapshot) = write_release_shim(dir.path());
+    let (release_shim, release_args, entry_snapshot) = write_release_shim(dir.path(), 0);
     let run_log = dir.path().join("run.args");
     let run_shim = write_stdout_shim(
         dir.path(),
@@ -1085,7 +1294,7 @@ fn publish_dry_run_forwards_exact_arguments_and_catalog_entry() {
 fn publish_without_zip_uses_latest_external_artifact_and_forwards_force() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = create_app_fixture(dir.path());
-    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path());
+    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path(), 0);
     let config_dir = dir.path().join("cfg");
     let config = write_config(&config_dir, Some(&release_shim), None);
 
@@ -1139,13 +1348,18 @@ fn publish_with_build_runs_eucli_run_packs_verifies_and_publishes() {
     // the store output directory, so a store package in the output directory
     // can only come from the `--build` chain.
     let build_artifact = dir.path().join("build-out").join("ai-draw-0.1.9.zip");
-    let (run_shim, run_log) = write_build_run_shim(
+    let (run_shim, run_log) = write_run_shim(
         dir.path(),
-        &fixture.app_dir,
-        &fixture.raw_zip,
-        &build_artifact,
+        &RunShimSpec {
+            app_dir: &fixture.app_dir,
+            template_zip: &fixture.raw_zip,
+            artifact_path: &build_artifact,
+            branch: None,
+            declared_actions: &[BUILD_ACTION],
+            cleanup_exit_code: 0,
+        },
     );
-    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path());
+    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path(), 0);
     let config_dir = dir.path().join("cfg");
     let config = write_config(&config_dir, Some(&release_shim), Some(&run_shim));
 
@@ -1164,8 +1378,12 @@ fn publish_with_build_runs_eucli_run_packs_verifies_and_publishes() {
     assert_eq!(parse_stdout_json(&output), json!({ "ok": true }));
 
     assert_eq!(
-        read_lines(&run_log),
-        strings(&["path", "ai-draw", "run", "ai-draw", "package", "--json"])
+        read_calls(&run_log),
+        vec![
+            strings(&["path", "ai-draw"]),
+            strings(&["run", "ai-draw", BUILD_ACTION, "--json"]),
+            strings(&["actions", "ai-draw", "--json"]),
+        ]
     );
 
     let dist_zip = config_dir
@@ -1202,13 +1420,18 @@ fn pack_verify_and_publish_build_never_write_into_app_dir() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = create_app_fixture(dir.path());
     let build_artifact = dir.path().join("build-out").join("ai-draw-0.1.9.zip");
-    let (run_shim, _run_log) = write_build_run_shim(
+    let (run_shim, _run_log) = write_run_shim(
         dir.path(),
-        &fixture.app_dir,
-        &fixture.raw_zip,
-        &build_artifact,
+        &RunShimSpec {
+            app_dir: &fixture.app_dir,
+            template_zip: &fixture.raw_zip,
+            artifact_path: &build_artifact,
+            branch: None,
+            declared_actions: &[BUILD_ACTION],
+            cleanup_exit_code: 0,
+        },
     );
-    let (release_shim, _release_args, _entry_snapshot) = write_release_shim(dir.path());
+    let (release_shim, _release_args, _entry_snapshot) = write_release_shim(dir.path(), 0);
     let config_dir = dir.path().join("cfg");
     let config = write_config(&config_dir, Some(&release_shim), Some(&run_shim));
     let app_dir_text = text(&fixture.app_dir);
@@ -1271,13 +1494,18 @@ fn config_store_out_dir_controls_default_pack_verify_and_publish() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = create_app_fixture(dir.path());
     let build_artifact = dir.path().join("build-out").join("ai-draw-0.1.9.zip");
-    let (run_shim, _run_log) = write_build_run_shim(
+    let (run_shim, _run_log) = write_run_shim(
         dir.path(),
-        &fixture.app_dir,
-        &fixture.raw_zip,
-        &build_artifact,
+        &RunShimSpec {
+            app_dir: &fixture.app_dir,
+            template_zip: &fixture.raw_zip,
+            artifact_path: &build_artifact,
+            branch: None,
+            declared_actions: &[BUILD_ACTION],
+            cleanup_exit_code: 0,
+        },
     );
-    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path());
+    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path(), 0);
     let config_dir = dir.path().join("cfg");
     let config = write_config(&config_dir, Some(&release_shim), Some(&run_shim));
     let app_dir_text = text(&fixture.app_dir);
@@ -1370,13 +1598,18 @@ fn publish_build_respects_explicit_out_dir() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = create_app_fixture(dir.path());
     let build_artifact = dir.path().join("build-out").join("ai-draw-0.1.9.zip");
-    let (run_shim, run_log) = write_build_run_shim(
+    let (run_shim, run_log) = write_run_shim(
         dir.path(),
-        &fixture.app_dir,
-        &fixture.raw_zip,
-        &build_artifact,
+        &RunShimSpec {
+            app_dir: &fixture.app_dir,
+            template_zip: &fixture.raw_zip,
+            artifact_path: &build_artifact,
+            branch: None,
+            declared_actions: &[BUILD_ACTION],
+            cleanup_exit_code: 0,
+        },
     );
-    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path());
+    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path(), 0);
     let config_dir = dir.path().join("cfg");
     let config = write_config(&config_dir, Some(&release_shim), Some(&run_shim));
     let explicit_out = dir.path().join("explicit-store");
@@ -1399,8 +1632,12 @@ fn publish_build_respects_explicit_out_dir() {
     assert_eq!(parse_stdout_json(&output), json!({ "ok": true }));
 
     assert_eq!(
-        read_lines(&run_log),
-        strings(&["path", "ai-draw", "run", "ai-draw", "package", "--json"])
+        read_calls(&run_log),
+        vec![
+            strings(&["path", "ai-draw"]),
+            strings(&["run", "ai-draw", BUILD_ACTION, "--json"]),
+            strings(&["actions", "ai-draw", "--json"]),
+        ]
     );
     assert!(
         expected_asset.is_file(),
@@ -1441,6 +1678,205 @@ fn publish_build_respects_explicit_out_dir() {
 }
 
 #[test]
+fn publish_build_runs_cleanup_action_after_success_with_branch_arg() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let branch = "000-ephemeral/pkg-123";
+    let (config, run_log, release_args) = write_cleanup_scenario(
+        dir.path(),
+        &fixture,
+        Some(branch),
+        &[BUILD_ACTION, CLEANUP_ACTION],
+        0,
+        0,
+    );
+
+    let output = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app",
+            "ai-draw",
+            "--build",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(parse_stdout_json(&output), json!({ "ok": true }));
+
+    assert_eq!(
+        read_calls(&run_log),
+        vec![
+            strings(&["path", "ai-draw"]),
+            strings(&["run", "ai-draw", BUILD_ACTION, "--json"]),
+            strings(&["actions", "ai-draw", "--json"]),
+            strings(&["run", "ai-draw", CLEANUP_ACTION, "--json", "--", branch]),
+        ]
+    );
+
+    // The cleanup call arrives strictly after `eucli-release publish`.
+    let timeline = read_lines(&timeline_log(dir.path()));
+    let release_index = timeline
+        .iter()
+        .position(|entry| entry == "release:publish")
+        .unwrap_or_else(|| panic!("缺少 release:publish 调用：{timeline:?}"));
+    let cleanup_index = timeline
+        .iter()
+        .position(|entry| entry == &format!("run:run:{CLEANUP_ACTION}"))
+        .unwrap_or_else(|| panic!("缺少收尾调用：{timeline:?}"));
+    assert!(
+        release_index < cleanup_index,
+        "收尾动作必须在发布之后：{timeline:?}"
+    );
+    assert_eq!(read_lines(&release_args)[2], "publish");
+}
+
+#[test]
+fn publish_build_runs_cleanup_action_even_when_release_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let branch = "000-ephemeral/pkg-456";
+    let (config, run_log, release_args) = write_cleanup_scenario(
+        dir.path(),
+        &fixture,
+        Some(branch),
+        &[BUILD_ACTION, CLEANUP_ACTION],
+        3,
+        0,
+    );
+
+    let output = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app",
+            "ai-draw",
+            "--build",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_exit_code(&output, 1);
+    assert!(
+        stderr_text(&output).contains("release-upload-broke"),
+        "{}",
+        stderr_text(&output)
+    );
+
+    let calls = read_calls(&run_log);
+    assert_eq!(
+        calls.last(),
+        Some(&strings(&[
+            "run",
+            "ai-draw",
+            CLEANUP_ACTION,
+            "--json",
+            "--",
+            branch
+        ])),
+        "{calls:?}"
+    );
+    assert_eq!(read_lines(&release_args)[2], "publish");
+}
+
+#[test]
+fn publish_build_skips_cleanup_when_repo_does_not_declare_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let (config, run_log, _release_args) = write_cleanup_scenario(
+        dir.path(),
+        &fixture,
+        Some("000-ephemeral/pkg-789"),
+        &[BUILD_ACTION],
+        0,
+        0,
+    );
+
+    let output = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app",
+            "ai-draw",
+            "--build",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(parse_stdout_json(&output), json!({ "ok": true }));
+
+    assert_eq!(
+        read_calls(&run_log),
+        vec![
+            strings(&["path", "ai-draw"]),
+            strings(&["run", "ai-draw", BUILD_ACTION, "--json"]),
+            strings(&["actions", "ai-draw", "--json"]),
+        ]
+    );
+    let timeline = read_lines(&timeline_log(dir.path()));
+    assert!(
+        !timeline
+            .iter()
+            .any(|entry| entry == &format!("run:run:{CLEANUP_ACTION}")),
+        "未声明收尾动作时不得调用：{timeline:?}"
+    );
+}
+
+#[test]
+fn publish_build_fails_when_cleanup_fails_after_publish_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let (config, run_log, _release_args) = write_cleanup_scenario(
+        dir.path(),
+        &fixture,
+        Some("000-ephemeral/pkg-999"),
+        &[BUILD_ACTION, CLEANUP_ACTION],
+        0,
+        4,
+    );
+
+    let output = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app",
+            "ai-draw",
+            "--build",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_exit_code(&output, 1);
+    let stderr = stderr_text(&output);
+    assert!(stderr.contains(CLEANUP_ACTION), "{stderr}");
+    assert!(stderr.contains("退出码 4"), "{stderr}");
+    assert!(stderr.contains("cleanup-broke"), "{stderr}");
+
+    // The publish succeeded remotely, but the leaked ephemeral branch makes the
+    // whole command fail with the cleanup error surfaced.
+    let calls = read_calls(&run_log);
+    assert_eq!(
+        calls.last(),
+        Some(&strings(&[
+            "run",
+            "ai-draw",
+            CLEANUP_ACTION,
+            "--json",
+            "--",
+            "000-ephemeral/pkg-999"
+        ])),
+        "{calls:?}"
+    );
+    let timeline = read_lines(&timeline_log(dir.path()));
+    assert!(
+        timeline.iter().any(|entry| entry == "release:publish"),
+        "{timeline:?}"
+    );
+}
+
+#[test]
 fn publish_rejects_build_combined_with_zip() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = create_app_fixture(dir.path());
@@ -1470,7 +1906,7 @@ fn publish_rejects_build_combined_with_zip() {
 fn unpublish_resolves_manifest_id_and_forwards_flags() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = create_app_fixture(dir.path());
-    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path());
+    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path(), 0);
     let run_log = dir.path().join("run.args");
     let run_shim = write_stdout_shim(
         dir.path(),
