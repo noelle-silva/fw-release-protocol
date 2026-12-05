@@ -98,9 +98,9 @@ fw-release-protocol publish (--app-dir <DIR> | --app <ID>) [--zip <ZIP>] \
 | 选项 | 含义 |
 | --- | --- |
 | `--zip <ZIP>` | 显式指定待发布商店包；省略时取外部商店包产出目录最新成品。与 `--build`、`--out-dir`、`--cleanup-action` 互斥。 |
-| `--build` | 发布前先调用 `eucli-run run <ID> <ACTION> --json` 执行应用打包动作，拿到原始 ZIP 后自动 `pack` 成商店包再走后续流程。 |
+| `--build` | 发布前先调用 `eucli-run run <ID> <ACTION> --json` 在已登记的主仓库目录执行打包动作，拿到原始 ZIP 后自动 `pack` 成商店包再走后续流程。**仅允许配合 `--app <ID>` 使用，禁止与 `--app-dir` 混用**（避免读分支清单却编主分支代码）。 |
 | `--build-action <ACTION>` | 配合 `--build` 使用的 `eucli-run` 动作名，默认 `package`。 |
-| `--cleanup-action <ACTION>` | 配合 `--build` 在发布流程结束后调用的 `eucli-run` 收尾动作名，默认 `package-cleanup`；应用未声明该动作则静默跳过，传空字符串禁用收尾调用。 |
+| `--cleanup-action <ACTION>` | 配合 `--build` 在发布流程结束后调用的 `eucli-run` 收尾钩子，默认 `package-cleanup`；本工具自身不会开 CF 分支，应用未声明该动作则静默跳过，传空字符串禁用。 |
 | `--out-dir <DIR>` | 配合 `--build` 指定商店包产出目录；省略时落到外部默认产出目录。与 `--zip` 互斥。 |
 | `--force` / `--dry-run` | 覆盖已存在发布 / 只预演不写远程。 |
 
@@ -121,17 +121,38 @@ fw-release-protocol publish --app ai-draw --build --dry-run   # 先预演
 fw-release-protocol publish --app ai-draw --build             # 构建 → 封装 → 校验 → 上传 → 自动收尾清理
 ```
 
-使用 `--build` 时，`eucli-run` 的仓库 id 取 `--app`；若用 `--app-dir` 寻址，则回退为清单里的 `id`。打包动作写出的原始 ZIP 路径从回执 `data.artifact.path` 读取（相对路径按应用目录解析），随后交给 `pack` 封装为商店包，写入 `--out-dir` 指定的目录或外部默认产出目录（`<store_out_dir>/<app_id>` / `<配置目录>/dist/<app_id>`）。整条链路对应用源码目录纯只读。
+`--build` 必须配合 `--app <ID>` 使用（不能与 `--app-dir` 混用），`eucli-run` 的仓库 id 即取 `--app`。打包动作写出的原始 ZIP 路径从回执 `data.artifact.path` 读取（相对路径按应用目录解析），随后交给 `pack` 封装为商店包，写入 `--out-dir` 指定的目录或外部默认产出目录（`<store_out_dir>/<app_id>` / `<配置目录>/dist/<app_id>`）。整条链路对应用源码目录纯只读。
 
-#### `--build` 完整生命周期与自动收尾
+#### 主分支发布 vs CF 分支工作树发布
+
+这两种发布路径的边界明确分开，不要混用：
+
+- **主分支发布（`--app <ID> --build`）**：`eucli-run` 注册表里登记的通常是主分支仓库目录，执行 `fw-release-protocol publish --app <ID> --build` 会直接在该已登记目录里触发应用的 `package` 动作并完成封装、校验与发布。
+- **CF 分支工作树发布（`--app-dir <分支工作树>`，不加 `--build`）**：如果你在 `eucli-cf` 开发空间里开了独立分支（例如 `...\worktrees\<任务>\<主题>`），想直接从该分支发布而不碰主分支，请按以下三步执行：
+
+```text
+# 1. 在 CF 分支工作树内自行构建并打出原始 ZIP
+# 2. 用 --app-dir 指向分支工作树封装商店包（对分支源码只读）
+fw-release-protocol pack --app-dir <分支工作树路径> --input <分支产出的原始ZIP>
+
+# 3. 用 --app-dir 指向同一分支工作树完成校验与发布（不要加 --build）
+fw-release-protocol publish --app-dir <分支工作树路径> --dry-run
+fw-release-protocol publish --app-dir <分支工作树路径>
+```
+
+> 为什么禁止 `--app-dir <分支工作树> --build`？因为 `--build` 底层会调 `eucli-run run <ID> package`，执行目录来自 `eucli-run` 登记的主仓库，而不是 `--app-dir`；为防止“清单读的是分支、编出来的却是主分支代码”，代码层面已直接拦截该组合。
+
+#### `--build` 完整生命周期与可选收尾钩子
 
 ```text
 构建（eucli-run run <ID> <build-action>）
   → 封装（pack：原始 ZIP → 商店包）
   → 校验（离线 verify_store_package）
   → 上传（eucli-release publish）
-  → 自动收尾清理（可选 eucli-run 收尾动作）
+  → 可选收尾清理（若应用声明了 cleanup-action）
 ```
+
+> **现状说明**：`fw-release-protocol` 自身不会调用 `eucli-cf` 创建临时分支；当前大多数应用的 `package` 动作也仍是直接在已登记的主分支目录里编译。`--cleanup-action` 是预留给“在自己的 `package` 动作里临时开 CF 分支构建、发完后再销毁”这类仓库的收尾钩子；普通仓库未声明该动作时自动静默跳过。
 
 只要打包动作成功返回，**无论后续封装、校验、上传成功还是失败**，退出前都会检查目标应用是否在 `eucli-run actions <ID> --json` 中声明了 `--cleanup-action`（默认 `package-cleanup`）：
 

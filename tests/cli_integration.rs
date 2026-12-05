@@ -1469,8 +1469,8 @@ fn pack_verify_and_publish_build_never_write_into_app_dir() {
         &config,
         &[
             "publish",
-            "--app-dir",
-            &app_dir_text,
+            "--app",
+            "ai-draw",
             "--build",
             "--dry-run",
             "--json",
@@ -1563,8 +1563,8 @@ fn config_store_out_dir_controls_default_pack_verify_and_publish() {
         &config,
         &[
             "publish",
-            "--app-dir",
-            &app_dir_text,
+            "--app",
+            "ai-draw",
             "--build",
             "--dry-run",
             "--json",
@@ -1900,6 +1900,28 @@ fn publish_rejects_build_combined_with_zip() {
         "{}",
         stderr_text(&output)
     );
+}
+
+#[test]
+fn publish_rejects_build_combined_with_app_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let config = write_config(&dir.path().join("cfg"), None, None);
+
+    let output = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app-dir",
+            &text(&fixture.app_dir),
+            "--build",
+            "--dry-run",
+        ],
+    );
+    assert_exit_code(&output, 1);
+    let stderr = stderr_text(&output);
+    assert!(stderr.contains("--build 不能与 --app-dir 混用"), "{stderr}");
+    assert!(stderr.contains("CF 分支工作树"), "{stderr}");
 }
 
 #[test]

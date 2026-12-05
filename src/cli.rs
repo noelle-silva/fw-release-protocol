@@ -90,6 +90,16 @@ enum Command {
     /// 离线校验商店包
     Verify(VerifyArgs),
     /// 校验并发布商店包（先离线校验，再委托 eucli-release）
+    #[command(after_help = "\
+发布模式说明：
+  1. 主分支一键发布（经 eucli-run 登记目录构建）：
+     fw-release-protocol publish --app <ID> --build
+  2. CF 分支工作树发布（不碰主分支，禁止加 --build）：
+     先在分支工作树内自行编译出原始 ZIP，再依次执行：
+       fw-release-protocol pack --app-dir <分支工作树> --input <原始ZIP>
+       fw-release-protocol publish --app-dir <分支工作树>
+
+注意：--build 只能配合 --app <ID> 使用，禁止与 --app-dir 混用，防止读分支清单却编主分支代码。")]
     Publish(PublishArgs),
     /// 从商店目录下架应用
     Unpublish(UnpublishArgs),
@@ -136,10 +146,10 @@ struct ConfigSetArgs {
         .args(["app_dir", "app"])
 ))]
 struct AppSourceArgs {
-    /// 应用根目录
+    /// 应用根目录（支持直接指向 CF 分支工作树；与 publish --build 互斥）
     #[arg(long = "app-dir", value_name = "DIR")]
     app_dir: Option<PathBuf>,
-    /// 已登记的应用 id（通过 eucli-run 解析目录）
+    /// 已登记的应用 id（通过 eucli-run 解析主仓库目录）
     #[arg(long, value_name = "ID")]
     app: Option<String>,
 }
@@ -184,7 +194,7 @@ struct PublishArgs {
     /// 待发布商店包（默认取外部商店包产出目录最新成品）
     #[arg(long, value_name = "ZIP")]
     zip: Option<PathBuf>,
-    /// 发布前先调用 eucli-run 执行打包动作并封装商店包（与 --zip 互斥）
+    /// 发布前先调用 eucli-run 在已登记目录执行打包动作并封装商店包（仅配合 --app 使用，与 --zip / --app-dir 互斥）
     #[arg(long, conflicts_with = "zip")]
     build: bool,
     /// 配合 --build 指定商店包产出目录（默认取外部产出目录，与 --zip 互斥）
@@ -197,7 +207,7 @@ struct PublishArgs {
         value_name = "ACTION"
     )]
     build_action: String,
-    /// 配合 --build 在发布结束后调用的 eucli-run 收尾动作名（默认 package-cleanup；应用未声明则跳过，传空串禁用）
+    /// 配合 --build 在发布结束后调用的 eucli-run 收尾钩子（默认 package-cleanup；本工具不自行开 CF 分支，应用未声明则静默跳过，传空串禁用）
     #[arg(
         long = "cleanup-action",
         default_value = "package-cleanup",
@@ -471,15 +481,21 @@ fn run_publish(session: &Session, args: &PublishArgs) -> Result<i32> {
         return publish_store_package(session, args, &app_dir, &facts, &zip_path);
     }
 
+    if args.source.app_dir.is_some() {
+        return Err(FwReleaseError::Validation(
+            "--build 不能与 --app-dir 混用：--build 会通过 eucli-run 在已登记的主仓库目录执行打包，不会编译 --app-dir 指定的分支目录。若要在 CF 分支工作树发布，请先在该分支目录自行编译出原始 ZIP，再依次执行 pack --app-dir <DIR> --input <ZIP> 与 publish --app-dir <DIR>（不要加 --build）；若要发布已登记的主分支，请改用 --app <ID> --build".to_string(),
+        ));
+    }
+
     let build_action = args.build_action.trim();
     if build_action.is_empty() {
         return Err(FwReleaseError::Validation(
             "--build-action 不能为空".to_string(),
         ));
     }
-    // `--app` names the eucli-run repository; `--app-dir` falls back to the
-    // manifest id so the build always targets the app being published.
-    let repo_id = args.source.app.as_deref().unwrap_or(&facts.id);
+    let repo_id = args.source.app.as_deref().ok_or_else(|| {
+        FwReleaseError::Validation("--build 必须配合 --app <ID> 使用".to_string())
+    })?;
     let receipt = session.run_client().run_action_json(
         repo_id,
         build_action,

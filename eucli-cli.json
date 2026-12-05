@@ -1,0 +1,13 @@
+{
+  "id": "fw-release-protocol",
+  "name": "fw-release-protocol",
+  "description": "FastWindow 应用商店发布协议工具：打包、离线校验、依赖一致性检查与发布事务编排",
+  "versionSource": "Cargo.toml",
+  "package": {
+    "windowsExecutable": "fw-release-protocol.exe",
+    "include": ["README.md"]
+  },
+  "verify": {
+    "versionArgs": ["--version"]
+  }
+}
