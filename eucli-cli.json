@@ -5,6 +5,7 @@
   "versionSource": "Cargo.toml",
   "package": {
     "windowsExecutable": "fw-release-protocol.exe",
+    "linuxExecutable": "fw-release-protocol",
     "include": ["README.md"]
   },
   "verify": {
