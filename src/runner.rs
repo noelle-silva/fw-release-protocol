@@ -389,11 +389,36 @@ fn push_release_config_arg(args: &mut Vec<OsString>, release_config: Option<&Pat
     }
 }
 
+/// Execute a prepared command, retrying transient Unix `ETXTBSY` races when a
+/// newly written script is executed concurrently with another thread's `fork`.
+fn execute_command(command: &mut Command) -> std::io::Result<Output> {
+    #[cfg(unix)]
+    {
+        const MAX_ATTEMPTS: usize = 5;
+        for attempt in 1..=MAX_ATTEMPTS {
+            match command.output() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && attempt < MAX_ATTEMPTS =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5 * attempt as u64));
+                }
+                outcome => return outcome,
+            }
+        }
+        unreachable!("retry loop always returns on the final attempt")
+    }
+    #[cfg(not(unix))]
+    {
+        command.output()
+    }
+}
+
 /// Spawn `executable` with `args`, capturing both output streams.
 fn run_tool(executable: &Path, args: &[OsString], label: &str, action: &str) -> Result<Output> {
-    Command::new(executable)
-        .args(args)
-        .output()
+    let mut command = Command::new(executable);
+    command.args(args);
+    execute_command(&mut command)
         .map_err(|error| FwReleaseError::Runner(format!("启动 {label} {action} 失败：{error}")))
 }
 
@@ -407,12 +432,13 @@ fn run_tool_streaming_stderr(
     label: &str,
     action: &str,
 ) -> Result<Output> {
-    Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .output()
+        .stderr(Stdio::inherit());
+    execute_command(&mut command)
         .map_err(|error| FwReleaseError::Runner(format!("启动 {label} {action} 失败：{error}")))
 }
 
