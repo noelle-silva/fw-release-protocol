@@ -20,15 +20,29 @@ const DEFAULT_RUN_BIN: &str = "eucli-run";
 /// Default `eucli-release` executable name used when a request leaves it unset.
 const DEFAULT_RELEASE_BIN: &str = "eucli-release";
 
-/// A `eucli-release publish` invocation.
+/// FastWindow release protocol constants passed to stateless `eucli-release`.
+const FW_TAG_TEMPLATE: &str = "v{id}-{version}";
+const FW_INDEX_MODE: &str = "aggregate-array";
+const FW_INDEX_ARRAY_FIELD: &str = "apps";
+const FW_INDEX_ID_FIELD: &str = "id";
+const FW_INDEX_VERSION_FIELD: &str = "version";
+const FW_INDEX_SORT_BY: &str = "name";
+const FW_INDEX_TIMESTAMP_FIELD: &str = "generatedAt";
+const FW_INDEX_HISTORY_FIELD: &str = "versions";
+
+/// A stateless `eucli-release publish` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleasePublishRequest {
     /// Resolved `eucli-release` executable.
     pub release_bin: String,
-    /// Optional explicit `eucli-release` config path.
-    pub release_config: Option<PathBuf>,
-    /// Release target name.
-    pub target: String,
+    /// Source GitHub repository (`owner/repo`) receiving the GitHub Release and asset.
+    pub release_repo: String,
+    /// Channel index GitHub repository (`owner/repo`).
+    pub index_repo: String,
+    /// Channel index branch name.
+    pub index_branch: String,
+    /// Aggregate catalog file path inside the index repository.
+    pub index_file: String,
     /// Application id.
     pub id: String,
     /// Application version.
@@ -43,15 +57,17 @@ pub struct ReleasePublishRequest {
     pub dry_run: bool,
 }
 
-/// A `eucli-release unpublish` invocation.
+/// A stateless `eucli-release unpublish` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseUnpublishRequest {
     /// Resolved `eucli-release` executable.
     pub release_bin: String,
-    /// Optional explicit `eucli-release` config path.
-    pub release_config: Option<PathBuf>,
-    /// Release target name.
-    pub target: String,
+    /// Channel index GitHub repository (`owner/repo`).
+    pub index_repo: String,
+    /// Channel index branch name.
+    pub index_branch: String,
+    /// Aggregate catalog file path inside the index repository.
+    pub index_file: String,
     /// Application id.
     pub id: String,
     /// Whether to run without mutating remote state.
@@ -320,19 +336,34 @@ impl EucliReleaseClient for CliEucliReleaseClient {
     fn publish(&self, request: &ReleasePublishRequest) -> Result<Value> {
         let executable = resolve_bin(Some(&request.release_bin), DEFAULT_RELEASE_BIN)?;
         let action = "publish";
-        let mut args: Vec<OsString> = Vec::new();
-        push_release_config_arg(&mut args, request.release_config.as_deref());
-        args.push("--target".into());
-        args.push(request.target.as_str().into());
-        args.push("publish".into());
-        args.push("--id".into());
-        args.push(request.id.as_str().into());
-        args.push("--version".into());
-        args.push(request.version.as_str().into());
-        args.push("--asset".into());
-        args.push(request.asset.as_os_str().to_owned());
-        args.push("--entry".into());
-        args.push(request.entry_json_path.as_os_str().to_owned());
+        let mut args: Vec<OsString> = vec![
+            "publish".into(),
+            "--release-repo".into(),
+            request.release_repo.as_str().into(),
+            "--tag-template".into(),
+            FW_TAG_TEMPLATE.into(),
+            "--id".into(),
+            request.id.as_str().into(),
+            "--version".into(),
+            request.version.as_str().into(),
+            "--asset".into(),
+            request.asset.as_os_str().to_owned(),
+            "--entry".into(),
+            request.entry_json_path.as_os_str().to_owned(),
+        ];
+        push_index_args(
+            &mut args,
+            &request.index_repo,
+            &request.index_branch,
+            &request.index_file,
+        );
+        args.push("--sort-by".into());
+        args.push(FW_INDEX_SORT_BY.into());
+        args.push("--timestamp-field".into());
+        args.push(FW_INDEX_TIMESTAMP_FIELD.into());
+        args.push("--require-existing-index".into());
+        args.push("--history-field".into());
+        args.push(FW_INDEX_HISTORY_FIELD.into());
         if request.force {
             args.push("--force".into());
         }
@@ -347,11 +378,15 @@ impl EucliReleaseClient for CliEucliReleaseClient {
     fn unpublish(&self, request: &ReleaseUnpublishRequest) -> Result<Value> {
         let executable = resolve_bin(Some(&request.release_bin), DEFAULT_RELEASE_BIN)?;
         let action = "unpublish";
-        let mut args: Vec<OsString> = Vec::new();
-        push_release_config_arg(&mut args, request.release_config.as_deref());
-        args.push("--target".into());
-        args.push(request.target.as_str().into());
-        args.push("unpublish".into());
+        let mut args: Vec<OsString> = vec!["unpublish".into()];
+        push_index_args(
+            &mut args,
+            &request.index_repo,
+            &request.index_branch,
+            &request.index_file,
+        );
+        args.push("--timestamp-field".into());
+        args.push(FW_INDEX_TIMESTAMP_FIELD.into());
         args.push("--id".into());
         args.push(request.id.as_str().into());
         if request.dry_run {
@@ -381,12 +416,27 @@ fn push_registry_arg(args: &mut Vec<OsString>, registry_override: Option<&Path>)
     }
 }
 
-/// Append the optional `--config <PATH>` prefix shared by `eucli-release` calls.
-fn push_release_config_arg(args: &mut Vec<OsString>, release_config: Option<&Path>) {
-    if let Some(config) = release_config {
-        args.push("--config".into());
-        args.push(config.as_os_str().to_owned());
-    }
+/// Append the FastWindow channel index protocol flags shared by `publish` and `unpublish`.
+fn push_index_args(
+    args: &mut Vec<OsString>,
+    index_repo: &str,
+    index_branch: &str,
+    index_file: &str,
+) {
+    args.push("--index-repo".into());
+    args.push(index_repo.into());
+    args.push("--index-branch".into());
+    args.push(index_branch.into());
+    args.push("--index-mode".into());
+    args.push(FW_INDEX_MODE.into());
+    args.push("--index-file".into());
+    args.push(index_file.into());
+    args.push("--array-field".into());
+    args.push(FW_INDEX_ARRAY_FIELD.into());
+    args.push("--id-field".into());
+    args.push(FW_INDEX_ID_FIELD.into());
+    args.push("--version-field".into());
+    args.push(FW_INDEX_VERSION_FIELD.into());
 }
 
 /// Spawn `executable` with `args`, capturing both output streams.
@@ -1128,13 +1178,14 @@ mod tests {
             None,
             0,
         );
-        let release_config = dir.path().join("eucli-release.toml");
         let asset = dir.path().join("ai-draw-0.1.9.zip");
         let entry = dir.path().join("entry.json");
         let request = ReleasePublishRequest {
             release_bin: path_text(&bin),
-            release_config: Some(release_config.clone()),
-            target: "fast-window".to_string(),
+            release_repo: "noelle-silva/ai-draw".to_string(),
+            index_repo: "noelle-silva/fast-window-plugins-download".to_string(),
+            index_branch: "main".to_string(),
+            index_file: "catalog.json".to_string(),
             id: "ai-draw".to_string(),
             version: "0.1.9".to_string(),
             asset: asset.clone(),
@@ -1148,11 +1199,11 @@ mod tests {
         assert_eq!(
             read_log(&log),
             vec![
-                "--config".to_string(),
-                path_text(&release_config),
-                "--target".to_string(),
-                "fast-window".to_string(),
                 "publish".to_string(),
+                "--release-repo".to_string(),
+                "noelle-silva/ai-draw".to_string(),
+                "--tag-template".to_string(),
+                "v{id}-{version}".to_string(),
                 "--id".to_string(),
                 "ai-draw".to_string(),
                 "--version".to_string(),
@@ -1161,6 +1212,27 @@ mod tests {
                 path_text(&asset),
                 "--entry".to_string(),
                 path_text(&entry),
+                "--index-repo".to_string(),
+                "noelle-silva/fast-window-plugins-download".to_string(),
+                "--index-branch".to_string(),
+                "main".to_string(),
+                "--index-mode".to_string(),
+                "aggregate-array".to_string(),
+                "--index-file".to_string(),
+                "catalog.json".to_string(),
+                "--array-field".to_string(),
+                "apps".to_string(),
+                "--id-field".to_string(),
+                "id".to_string(),
+                "--version-field".to_string(),
+                "version".to_string(),
+                "--sort-by".to_string(),
+                "name".to_string(),
+                "--timestamp-field".to_string(),
+                "generatedAt".to_string(),
+                "--require-existing-index".to_string(),
+                "--history-field".to_string(),
+                "versions".to_string(),
                 "--force".to_string(),
                 "--dry-run".to_string(),
                 "--json".to_string(),
@@ -1184,8 +1256,10 @@ mod tests {
         let entry = dir.path().join("entry.json");
         let request = ReleasePublishRequest {
             release_bin: path_text(&bin),
-            release_config: None,
-            target: "beta".to_string(),
+            release_repo: "acme/ai-draw".to_string(),
+            index_repo: "acme/store-index".to_string(),
+            index_branch: "beta".to_string(),
+            index_file: "channels/beta.json".to_string(),
             id: "ai-draw".to_string(),
             version: "1.0.0".to_string(),
             asset: asset.clone(),
@@ -1199,9 +1273,11 @@ mod tests {
         assert_eq!(
             args,
             vec![
-                "--target".to_string(),
-                "beta".to_string(),
                 "publish".to_string(),
+                "--release-repo".to_string(),
+                "acme/ai-draw".to_string(),
+                "--tag-template".to_string(),
+                "v{id}-{version}".to_string(),
                 "--id".to_string(),
                 "ai-draw".to_string(),
                 "--version".to_string(),
@@ -1210,10 +1286,30 @@ mod tests {
                 path_text(&asset),
                 "--entry".to_string(),
                 path_text(&entry),
+                "--index-repo".to_string(),
+                "acme/store-index".to_string(),
+                "--index-branch".to_string(),
+                "beta".to_string(),
+                "--index-mode".to_string(),
+                "aggregate-array".to_string(),
+                "--index-file".to_string(),
+                "channels/beta.json".to_string(),
+                "--array-field".to_string(),
+                "apps".to_string(),
+                "--id-field".to_string(),
+                "id".to_string(),
+                "--version-field".to_string(),
+                "version".to_string(),
+                "--sort-by".to_string(),
+                "name".to_string(),
+                "--timestamp-field".to_string(),
+                "generatedAt".to_string(),
+                "--require-existing-index".to_string(),
+                "--history-field".to_string(),
+                "versions".to_string(),
                 "--json".to_string(),
             ]
         );
-        assert!(!args.iter().any(|arg| arg == "--config"));
         assert!(!args.iter().any(|arg| arg == "--force"));
         assert!(!args.iter().any(|arg| arg == "--dry-run"));
     }
@@ -1230,11 +1326,11 @@ mod tests {
             None,
             0,
         );
-        let release_config = dir.path().join("eucli-release.toml");
         let request = ReleaseUnpublishRequest {
             release_bin: path_text(&bin),
-            release_config: Some(release_config.clone()),
-            target: "fast-window".to_string(),
+            index_repo: "noelle-silva/fast-window-plugins-download".to_string(),
+            index_branch: "main".to_string(),
+            index_file: "catalog.json".to_string(),
             id: "ai-draw".to_string(),
             dry_run: true,
         };
@@ -1244,11 +1340,23 @@ mod tests {
         assert_eq!(
             read_log(&log),
             vec![
-                "--config".to_string(),
-                path_text(&release_config),
-                "--target".to_string(),
-                "fast-window".to_string(),
                 "unpublish".to_string(),
+                "--index-repo".to_string(),
+                "noelle-silva/fast-window-plugins-download".to_string(),
+                "--index-branch".to_string(),
+                "main".to_string(),
+                "--index-mode".to_string(),
+                "aggregate-array".to_string(),
+                "--index-file".to_string(),
+                "catalog.json".to_string(),
+                "--array-field".to_string(),
+                "apps".to_string(),
+                "--id-field".to_string(),
+                "id".to_string(),
+                "--version-field".to_string(),
+                "version".to_string(),
+                "--timestamp-field".to_string(),
+                "generatedAt".to_string(),
                 "--id".to_string(),
                 "ai-draw".to_string(),
                 "--dry-run".to_string(),
@@ -1270,8 +1378,10 @@ mod tests {
         );
         let request = ReleasePublishRequest {
             release_bin: path_text(&bin),
-            release_config: None,
-            target: "fast-window".to_string(),
+            release_repo: "noelle-silva/ai-draw".to_string(),
+            index_repo: "noelle-silva/fast-window-plugins-download".to_string(),
+            index_branch: "main".to_string(),
+            index_file: "catalog.json".to_string(),
             id: "ai-draw".to_string(),
             version: "0.1.9".to_string(),
             asset: dir.path().join("ai-draw.zip"),
@@ -1302,8 +1412,9 @@ mod tests {
         );
         let request = ReleaseUnpublishRequest {
             release_bin: path_text(&bin),
-            release_config: None,
-            target: "fast-window".to_string(),
+            index_repo: "noelle-silva/fast-window-plugins-download".to_string(),
+            index_branch: "main".to_string(),
+            index_file: "catalog.json".to_string(),
             id: "ai-draw".to_string(),
             dry_run: false,
         };
@@ -1326,8 +1437,10 @@ mod tests {
 
         let request = ReleasePublishRequest {
             release_bin: "fw-missing-release-xyz".to_string(),
-            release_config: None,
-            target: "fast-window".to_string(),
+            release_repo: "noelle-silva/ai-draw".to_string(),
+            index_repo: "noelle-silva/fast-window-plugins-download".to_string(),
+            index_branch: "main".to_string(),
+            index_file: "catalog.json".to_string(),
             id: "ai-draw".to_string(),
             version: "0.1.9".to_string(),
             asset: PathBuf::from("ai-draw.zip"),

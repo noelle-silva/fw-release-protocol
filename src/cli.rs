@@ -69,12 +69,15 @@ struct GlobalArgs {
     /// 显式指定便携配置路径（默认取可执行文件同目录的 config.toml）
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
-    /// 覆盖配置中的发布目标名
-    #[arg(long, global = true, value_name = "NAME")]
-    target: Option<String>,
-    /// 透传给 eucli-release 的 --config 路径
-    #[arg(long = "eucli-release-config", global = true, value_name = "PATH")]
-    eucli_release_config: Option<PathBuf>,
+    /// 覆盖（或在 config set 中设置）渠道索引仓库（owner/repo）
+    #[arg(long = "index-repo", global = true, value_name = "OWNER/REPO")]
+    index_repo: Option<String>,
+    /// 覆盖（或在 config set 中设置）渠道索引分支
+    #[arg(long = "index-branch", global = true, value_name = "BRANCH")]
+    index_branch: Option<String>,
+    /// 覆盖（或在 config set 中设置）渠道索引文件路径
+    #[arg(long = "index-file", global = true, value_name = "PATH")]
+    index_file: Option<String>,
     /// 透传给 eucli-run 的 --registry 路径
     #[arg(long = "eucli-run-registry", global = true, value_name = "PATH")]
     eucli_run_registry: Option<PathBuf>,
@@ -124,9 +127,6 @@ struct ConfigShowArgs {
 
 #[derive(Debug, Args)]
 struct ConfigSetArgs {
-    /// 设置 default_target
-    #[arg(long, value_name = "NAME")]
-    default_target: Option<String>,
     /// 设置 eucli-release 可执行文件（传空字符串清除）
     #[arg(long = "eucli-release-bin", value_name = "PATH")]
     eucli_release_bin: Option<String>,
@@ -215,6 +215,9 @@ struct PublishArgs {
         conflicts_with = "zip"
     )]
     cleanup_action: String,
+    /// 目标 GitHub Release 仓库（owner/repo；省略时自动从应用目录的 git origin 解析）
+    #[arg(long = "release-repo", value_name = "OWNER/REPO")]
+    release_repo: Option<String>,
     /// 覆盖已存在的发布
     #[arg(long)]
     force: bool,
@@ -285,8 +288,9 @@ impl From<PackageFormArg> for PackageForm {
 struct Session {
     config_path: PathBuf,
     config: FwConfig,
-    target: String,
-    eucli_release_config: Option<PathBuf>,
+    index_repo: String,
+    index_branch: String,
+    index_file: String,
     eucli_run_registry: Option<PathBuf>,
 }
 
@@ -294,15 +298,28 @@ impl Session {
     fn load(global: &GlobalArgs) -> Result<Self> {
         let config_path = config::resolve_config_path(global.config.as_deref())?;
         let config = config::load_config(&config_path)?;
-        let target = global
-            .target
-            .clone()
-            .unwrap_or_else(|| config.default_target.clone());
+        let raw_index_repo = global
+            .index_repo
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(config.index_repo.as_str());
+        let raw_index_branch = global
+            .index_branch
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(config.index_branch.as_str());
+        let raw_index_file = global
+            .index_file
+            .as_deref()
+            .unwrap_or(config.index_file.as_str());
+        let (index_repo, index_branch, index_file) =
+            config::validate_index_settings(raw_index_repo, raw_index_branch, raw_index_file)?;
         Ok(Self {
             config_path,
             config,
-            target,
-            eucli_release_config: global.eucli_release_config.clone(),
+            index_repo,
+            index_branch,
+            index_file,
             eucli_run_registry: global.eucli_run_registry.clone(),
         })
     }
@@ -344,7 +361,7 @@ impl Session {
 fn dispatch(cli: Cli) -> Result<i32> {
     let session = Session::load(&cli.global)?;
     match cli.command {
-        Command::Config(action) => run_config(&session, action),
+        Command::Config(action) => run_config(&session, &cli.global, action),
         Command::Pack(args) => run_pack(&session, &args),
         Command::Verify(args) => run_verify(&session, &args),
         Command::Publish(args) => run_publish(&session, &args),
@@ -353,7 +370,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
     }
 }
 
-fn run_config(session: &Session, action: ConfigAction) -> Result<i32> {
+fn run_config(session: &Session, global: &GlobalArgs, action: ConfigAction) -> Result<i32> {
     match action {
         ConfigAction::Show(args) => {
             if args.json {
@@ -364,7 +381,9 @@ fn run_config(session: &Session, action: ConfigAction) -> Result<i32> {
             } else {
                 let mut out = String::new();
                 let _ = writeln!(out, "配置文件：{}", session.config_path.display());
-                let _ = writeln!(out, "default_target：{}", session.config.default_target);
+                let _ = writeln!(out, "index_repo：{}", session.config.index_repo);
+                let _ = writeln!(out, "index_branch：{}", session.config.index_branch);
+                let _ = writeln!(out, "index_file：{}", session.config.index_file);
                 let _ = writeln!(
                     out,
                     "eucli_release_bin：{}",
@@ -386,8 +405,14 @@ fn run_config(session: &Session, action: ConfigAction) -> Result<i32> {
         }
         ConfigAction::Set(args) => {
             let mut config = session.config.clone();
-            if let Some(value) = &args.default_target {
-                config.default_target = value.trim().to_string();
+            if global.index_repo.is_some() {
+                config.index_repo = session.index_repo.clone();
+            }
+            if global.index_branch.is_some() {
+                config.index_branch = session.index_branch.clone();
+            }
+            if global.index_file.is_some() {
+                config.index_file = session.index_file.clone();
             }
             if let Some(value) = &args.eucli_release_bin {
                 config.eucli_release_bin = optional_trimmed(value);
@@ -475,10 +500,22 @@ fn run_publish(session: &Session, args: &PublishArgs) -> Result<i32> {
     let app_dir = session.resolve_app_dir(&args.source)?;
     let protocol_dir = manifest::locate_protocol_dir(&app_dir)?;
     let facts = manifest::load_manifest_facts(&protocol_dir)?;
+    let explicit_release_repo = args
+        .release_repo
+        .as_deref()
+        .map(common::parse_github_owner_repo)
+        .transpose()?;
 
     if !args.build {
         let zip_path = resolve_publish_artifact(session, args, &facts)?;
-        return publish_store_package(session, args, &app_dir, &facts, &zip_path);
+        return publish_store_package(
+            session,
+            args,
+            &app_dir,
+            &facts,
+            &zip_path,
+            explicit_release_repo.as_deref(),
+        );
     }
 
     if args.source.app_dir.is_some() {
@@ -496,6 +533,11 @@ fn run_publish(session: &Session, args: &PublishArgs) -> Result<i32> {
     let repo_id = args.source.app.as_deref().ok_or_else(|| {
         FwReleaseError::Validation("--build 必须配合 --app <ID> 使用".to_string())
     })?;
+    // Fail fast before running an expensive build if the source repo cannot be resolved.
+    let resolved_release_repo = match explicit_release_repo {
+        Some(repo) => repo,
+        None => common::resolve_git_origin_repo(&app_dir)?,
+    };
     let receipt = session.run_client().run_action_json(
         repo_id,
         build_action,
@@ -513,7 +555,14 @@ fn run_publish(session: &Session, args: &PublishArgs) -> Result<i32> {
         };
         let packed =
             packager::pack_store_package(&app_dir, &raw_zip, PackageForm::Archive, &out_dir)?;
-        publish_store_package(session, args, &app_dir, &facts, &packed.path)
+        publish_store_package(
+            session,
+            args,
+            &app_dir,
+            &facts,
+            &packed.path,
+            Some(&resolved_release_repo),
+        )
     })();
 
     let cleanup_action = args.cleanup_action.trim();
@@ -549,25 +598,32 @@ fn resolve_publish_artifact(
 }
 
 /// Verify an existing store package offline, then upload it through
-/// `eucli-release` and print the protocol summary.
+/// stateless `eucli-release` and print the protocol summary.
 fn publish_store_package(
     session: &Session,
     args: &PublishArgs,
     app_dir: &Path,
     facts: &manifest::ManifestFacts,
     zip_path: &Path,
+    pre_resolved_release_repo: Option<&str>,
 ) -> Result<i32> {
     let version = common::read_version(app_dir, &facts.version_source)?;
     let icon = common::build_catalog_icon(app_dir, &facts.icon)?;
     let verified = verify::verify_store_package(app_dir, zip_path, None)?;
+    let release_repo = match pre_resolved_release_repo {
+        Some(repo) => repo.to_string(),
+        None => common::resolve_git_origin_repo(app_dir)?,
+    };
 
     let entry = catalog::build_fw_catalog_entry(facts, &version, &icon);
     let entry_file = write_entry_temp_file(&entry)?;
 
     let request = ReleasePublishRequest {
         release_bin: session.release_bin(),
-        release_config: session.eucli_release_config.clone(),
-        target: session.target.clone(),
+        release_repo: release_repo.clone(),
+        index_repo: session.index_repo.clone(),
+        index_branch: session.index_branch.clone(),
+        index_file: session.index_file.clone(),
         id: facts.id.clone(),
         version: version.clone(),
         asset: verified.artifact.path.clone(),
@@ -590,8 +646,8 @@ fn publish_store_package(
         };
         let _ = writeln!(
             out,
-            "{action}：{} v{} → {}",
-            facts.id, version, session.target
+            "{action}：{} v{} → {release_repo}（索引：{}@{} {}）",
+            facts.id, version, session.index_repo, session.index_branch, session.index_file
         );
         let _ = writeln!(out, "成品：{}", verified.artifact.path.display());
         let _ = writeln!(out, "sha256：{}", verified.artifact.sha256);
@@ -635,8 +691,9 @@ fn run_unpublish(session: &Session, args: &UnpublishArgs) -> Result<i32> {
     let app_id = resolve_unpublish_id(session, args)?;
     let request = ReleaseUnpublishRequest {
         release_bin: session.release_bin(),
-        release_config: session.eucli_release_config.clone(),
-        target: session.target.clone(),
+        index_repo: session.index_repo.clone(),
+        index_branch: session.index_branch.clone(),
+        index_file: session.index_file.clone(),
         id: app_id.clone(),
         dry_run: args.dry_run,
     };
@@ -649,7 +706,10 @@ fn run_unpublish(session: &Session, args: &UnpublishArgs) -> Result<i32> {
         } else {
             "下架完成"
         };
-        print_text(&format!("{action}：{app_id} → {}", session.target))?;
+        print_text(&format!(
+            "{action}：{app_id} → {}@{} {}",
+            session.index_repo, session.index_branch, session.index_file
+        ))?;
     }
     Ok(0)
 }
@@ -974,4 +1034,15 @@ fn print_json<T: Serialize>(value: &T) -> Result<()> {
 fn print_text(text: &str) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{text}").map_err(|error| FwReleaseError::io("写入标准输出失败", error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
 }

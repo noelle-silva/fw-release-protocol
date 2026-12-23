@@ -10,6 +10,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,135 @@ pub fn is_safe_id(value: &str) -> bool {
         && trimmed.chars().all(|character| {
             character.is_ascii_alphanumeric() || character == '_' || character == '-'
         })
+}
+
+/// Validate a strict `owner/repo` GitHub repository slug (no URL scheme, no `.git` suffix).
+///
+/// Returns the normalized `owner/repo` string when valid.
+pub fn parse_owner_repo_strict(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (owner, repo) = trimmed.split_once('/')?;
+    if repo.contains('/') {
+        return None;
+    }
+    if !is_valid_github_owner(owner) || !is_valid_github_repo(repo) {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+fn is_valid_github_owner(owner: &str) -> bool {
+    !owner.is_empty()
+        && owner.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        })
+}
+
+fn is_valid_github_repo(repo: &str) -> bool {
+    !repo.is_empty()
+        && repo != "."
+        && repo != ".."
+        && !repo.ends_with(".git")
+        && repo.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || character == '-'
+                || character == '_'
+                || character == '.'
+        })
+}
+
+/// Parse a GitHub repository identifier into `owner/repo`.
+///
+/// Supports:
+/// - `owner/repo`
+/// - `https://github.com/owner/repo(.git)`
+/// - `git@github.com:owner/repo(.git)`
+/// - `ssh://git@github.com/owner/repo(.git)`
+pub fn parse_github_owner_repo(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FwReleaseError::Validation(
+            "GitHub 仓库标识不能为空，请提供 owner/repo 或 GitHub 远程地址".to_string(),
+        ));
+    }
+
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://github.com/")
+        .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "git@github.com:"))
+        .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "ssh://git@github.com/"))
+    {
+        let cleaned = rest.trim_end_matches('/');
+        let without_git = cleaned.strip_suffix(".git").unwrap_or(cleaned);
+        return parse_owner_repo_strict(without_git).ok_or_else(|| {
+            FwReleaseError::Validation(format!(
+                "GitHub 仓库地址格式无效，无法解析为 owner/repo：{trimmed}"
+            ))
+        });
+    }
+
+    if trimmed.contains("://") || trimmed.contains('@') || trimmed.contains(':') {
+        return Err(FwReleaseError::Validation(format!(
+            "不支持非 GitHub 仓库地址：{trimmed}（仅支持 github.com 或 owner/repo）"
+        )));
+    }
+
+    parse_owner_repo_strict(trimmed).ok_or_else(|| {
+        FwReleaseError::Validation(format!(
+            "GitHub 仓库标识必须是有效的 owner/repo 格式：{trimmed}"
+        ))
+    })
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+/// Resolve `owner/repo` from `git -C <repo_dir> remote get-url origin`.
+///
+/// Fails fast with a clear Chinese error if `repo_dir` is not a git repository,
+/// lacks an `origin` remote, or points at a non-GitHub host.
+pub fn resolve_git_origin_repo(repo_dir: &Path) -> Result<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .map_err(|error| {
+            FwReleaseError::Runner(format!(
+                "执行 git 获取仓库 origin 远程地址失败（{}）：{error}",
+                repo_dir.display()
+            ))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let reason = if detail.is_empty() {
+            format!("退出码 {:?}", output.status.code())
+        } else {
+            detail.to_string()
+        };
+        return Err(FwReleaseError::Validation(format!(
+            "无法从仓库目录 {} 解析 git origin 远程地址：{reason}；请确认仓库已配置 GitHub origin 远程，或通过 --release-repo <OWNER/REPO> 显式指定",
+            repo_dir.display()
+        )));
+    }
+
+    let remote_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if remote_url.is_empty() {
+        return Err(FwReleaseError::Validation(format!(
+            "仓库目录 {} 的 git origin 远程地址为空；请配置 GitHub origin 远程，或通过 --release-repo <OWNER/REPO> 显式指定",
+            repo_dir.display()
+        )));
+    }
+
+    parse_github_owner_repo(&remote_url).map_err(|error| {
+        FwReleaseError::Validation(format!(
+            "仓库目录 {} 的 git origin 不是有效的 GitHub 仓库（{remote_url}）：{error}；请改用 GitHub 远程或通过 --release-repo <OWNER/REPO> 显式指定",
+            repo_dir.display()
+        ))
+    })
 }
 
 /// Parse a strict `x.y.z` version (no leading zeroes); returns the trimmed text.
@@ -609,5 +739,150 @@ mod tests {
         let missing_text = missing.to_string_lossy().into_owned();
         assert!(resolve_executable_in_dirs(&missing_text, &[]).is_none());
         assert!(resolve_executable_in_dirs("   ", &[]).is_none());
+    }
+
+    #[test]
+    fn parse_github_owner_repo_supports_all_github_forms() {
+        assert_eq!(
+            parse_github_owner_repo("noelle-silva/fast-window-plugins-download").unwrap(),
+            "noelle-silva/fast-window-plugins-download"
+        );
+        assert_eq!(
+            parse_github_owner_repo("  my_org/my.repo-1  ").unwrap(),
+            "my_org/my.repo-1"
+        );
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/noelle-silva/ai-draw").unwrap(),
+            "noelle-silva/ai-draw"
+        );
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/noelle-silva/ai-draw.git").unwrap(),
+            "noelle-silva/ai-draw"
+        );
+        assert_eq!(
+            parse_github_owner_repo("HTTPS://GitHub.com/noelle-silva/ai-draw.git/").unwrap(),
+            "noelle-silva/ai-draw"
+        );
+        assert_eq!(
+            parse_github_owner_repo("git@github.com:noelle-silva/ai-draw").unwrap(),
+            "noelle-silva/ai-draw"
+        );
+        assert_eq!(
+            parse_github_owner_repo("git@github.com:noelle-silva/ai-draw.git").unwrap(),
+            "noelle-silva/ai-draw"
+        );
+        assert_eq!(
+            parse_github_owner_repo("ssh://git@github.com/noelle-silva/ai-draw").unwrap(),
+            "noelle-silva/ai-draw"
+        );
+        assert_eq!(
+            parse_github_owner_repo("ssh://git@github.com/noelle-silva/ai-draw.git").unwrap(),
+            "noelle-silva/ai-draw"
+        );
+    }
+
+    #[test]
+    fn parse_github_owner_repo_rejects_non_github_and_malformed_inputs() {
+        for bad in [
+            "",
+            "   ",
+            "only-owner",
+            "owner/",
+            "/repo",
+            "owner/repo/extra",
+            "owner/..",
+            "owner/.",
+            "owner/repo.git",
+            "github.com/repo",
+            "https://github.com/owner/repo/extra",
+            "https://github.com/owner/.git",
+        ] {
+            assert!(
+                parse_github_owner_repo(bad).is_err(),
+                "should reject: {bad}"
+            );
+        }
+
+        for non_github in [
+            "https://gitlab.com/org/repo.git",
+            "git@gitlab.com:org/repo.git",
+            "ssh://git@bitbucket.org/org/repo.git",
+            "http://github.com/org/repo.git",
+            "file:///tmp/repo.git",
+        ] {
+            let err = parse_github_owner_repo(non_github).unwrap_err().to_string();
+            assert!(
+                err.contains("非 GitHub"),
+                "unexpected error for {non_github}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_git_origin_repo_parses_origin_and_rejects_non_github() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        // Not a git repository yet.
+        let not_git_err = resolve_git_origin_repo(&repo_dir).unwrap_err().to_string();
+        assert!(not_git_err.contains("git origin"), "{not_git_err}");
+        assert!(not_git_err.contains("--release-repo"), "{not_git_err}");
+
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        // Git repo without origin.
+        let no_origin_err = resolve_git_origin_repo(&repo_dir).unwrap_err().to_string();
+        assert!(no_origin_err.contains("git origin"), "{no_origin_err}");
+
+        // Valid GitHub SSH origin.
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:noelle-silva/ai-draw.git"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(
+            resolve_git_origin_repo(&repo_dir).unwrap(),
+            "noelle-silva/ai-draw"
+        );
+
+        // Switch origin to a non-GitHub host.
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args([
+                "remote",
+                "set-url",
+                "origin",
+                "https://gitlab.com/noelle-silva/ai-draw.git"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let non_github_err = resolve_git_origin_repo(&repo_dir).unwrap_err().to_string();
+        assert!(
+            non_github_err.contains("不是有效的 GitHub 仓库"),
+            "{non_github_err}"
+        );
+        assert!(
+            non_github_err.contains("--release-repo"),
+            "{non_github_err}"
+        );
     }
 }

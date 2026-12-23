@@ -108,13 +108,95 @@ fn timeline_log(dir: &Path) -> PathBuf {
 fn write_config(dir: &Path, release_bin: Option<&Path>, run_bin: Option<&Path>) -> PathBuf {
     let path = dir.join("config.toml");
     let config = FwConfig {
-        default_target: "fast-window".to_string(),
         eucli_release_bin: release_bin.map(text),
         eucli_run_bin: run_bin.map(text),
-        store_out_dir: None,
+        ..FwConfig::default()
     };
     save_config(&path, &config).unwrap();
     path
+}
+
+fn init_git_origin(repo_dir: &Path, origin_url: &str) {
+    let init = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .arg("init")
+        .output()
+        .expect("git init 失败");
+    assert!(
+        init.status.success(),
+        "git init 失败：{}",
+        stderr_text(&init)
+    );
+    let remote = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["remote", "add", "origin", origin_url])
+        .output()
+        .expect("git remote add origin 失败");
+    assert!(
+        remote.status.success(),
+        "git remote add origin 失败：{}",
+        stderr_text(&remote)
+    );
+}
+
+struct PublishArgsSpec<'a> {
+    release_repo: &'a str,
+    asset: &'a Path,
+    entry: &'a str,
+    index_repo: &'a str,
+    index_branch: &'a str,
+    index_file: &'a str,
+    force: bool,
+    dry_run: bool,
+}
+
+fn expected_publish_args(spec: &PublishArgsSpec<'_>) -> Vec<String> {
+    let mut args = vec![
+        "publish".to_string(),
+        "--release-repo".to_string(),
+        spec.release_repo.to_string(),
+        "--tag-template".to_string(),
+        "v{id}-{version}".to_string(),
+        "--id".to_string(),
+        "ai-draw".to_string(),
+        "--version".to_string(),
+        "0.1.9".to_string(),
+        "--asset".to_string(),
+        text(spec.asset),
+        "--entry".to_string(),
+        spec.entry.to_string(),
+        "--index-repo".to_string(),
+        spec.index_repo.to_string(),
+        "--index-branch".to_string(),
+        spec.index_branch.to_string(),
+        "--index-mode".to_string(),
+        "aggregate-array".to_string(),
+        "--index-file".to_string(),
+        spec.index_file.to_string(),
+        "--array-field".to_string(),
+        "apps".to_string(),
+        "--id-field".to_string(),
+        "id".to_string(),
+        "--version-field".to_string(),
+        "version".to_string(),
+        "--sort-by".to_string(),
+        "name".to_string(),
+        "--timestamp-field".to_string(),
+        "generatedAt".to_string(),
+        "--require-existing-index".to_string(),
+        "--history-field".to_string(),
+        "versions".to_string(),
+    ];
+    if spec.force {
+        args.push("--force".to_string());
+    }
+    if spec.dry_run {
+        args.push("--dry-run".to_string());
+    }
+    args.push("--json".to_string());
+    args
 }
 
 /// Snapshot every path under `root`: directories contribute their path,
@@ -572,6 +654,7 @@ fn create_app_fixture(root: &Path) -> AppFixture {
         serde_json::to_string_pretty(&app_manifest()).unwrap(),
     )
     .unwrap();
+    init_git_origin(&app_dir, "https://github.com/noelle-silva/ai-draw.git");
 
     let raw_source = root.join("raw-source");
     fs::create_dir_all(raw_source.join("bin")).unwrap();
@@ -722,8 +805,12 @@ fn portable_config_is_created_next_to_the_copied_binary() {
         .args([
             "config",
             "set",
-            "--default-target",
+            "--index-repo",
+            "acme-org/store-index",
+            "--index-branch",
             "staging",
+            "--index-file",
+            "channels/staging.json",
             "--eucli-release-bin",
             "release-shim",
             "--eucli-run-bin",
@@ -750,9 +837,30 @@ fn portable_config_is_created_next_to_the_copied_binary() {
         shown["configPath"].as_str(),
         Some(expected_config_path.as_str())
     );
-    assert_eq!(shown["config"]["default_target"], json!("staging"));
+    assert_eq!(shown["config"]["index_repo"], json!("acme-org/store-index"));
+    assert_eq!(shown["config"]["index_branch"], json!("staging"));
+    assert_eq!(
+        shown["config"]["index_file"],
+        json!("channels/staging.json")
+    );
     assert_eq!(shown["config"]["eucli_release_bin"], json!("release-shim"));
     assert_eq!(shown["config"]["eucli_run_bin"], json!("run-shim"));
+
+    let show_text = Command::new(&copied)
+        .args(["config", "show"])
+        .output()
+        .unwrap();
+    assert_success(&show_text);
+    let text_out = stdout_text(&show_text);
+    assert!(
+        text_out.contains("index_repo：acme-org/store-index"),
+        "{text_out}"
+    );
+    assert!(text_out.contains("index_branch：staging"), "{text_out}");
+    assert!(
+        text_out.contains("index_file：channels/staging.json"),
+        "{text_out}"
+    );
 
     // An empty value clears an optional bin override; other fields survive.
     let clear = Command::new(&copied)
@@ -767,7 +875,12 @@ fn portable_config_is_created_next_to_the_copied_binary() {
     assert_success(&show);
     let shown = parse_stdout_json(&show);
     assert_eq!(shown["config"]["eucli_run_bin"], Value::Null);
-    assert_eq!(shown["config"]["default_target"], json!("staging"));
+    assert_eq!(shown["config"]["index_repo"], json!("acme-org/store-index"));
+    assert_eq!(shown["config"]["index_branch"], json!("staging"));
+    assert_eq!(
+        shown["config"]["index_file"],
+        json!("channels/staging.json")
+    );
     assert_eq!(shown["config"]["eucli_release_bin"], json!("release-shim"));
 }
 
@@ -1225,11 +1338,17 @@ fn publish_dry_run_forwards_exact_arguments_and_catalog_entry() {
     let output = run_cli(
         &config,
         &[
-            "--target",
+            "--index-repo",
+            "acme-org/beta-index",
+            "--index-branch",
             "beta",
+            "--index-file",
+            "channels/beta.json",
             "publish",
             "--app",
             "ai-draw",
+            "--release-repo",
+            "acme-org/ai-draw-custom",
             "--zip",
             &text(&store_zip),
             "--dry-run",
@@ -1242,27 +1361,22 @@ fn publish_dry_run_forwards_exact_arguments_and_catalog_entry() {
     assert_eq!(read_lines(&run_log), strings(&["path", "ai-draw"]));
 
     let forwarded = read_lines(&release_args);
-    assert_eq!(forwarded.len(), 13, "{forwarded:?}");
-    let head: Vec<&str> = forwarded[..8].iter().map(String::as_str).collect();
+    assert_eq!(forwarded.len(), 36, "{forwarded:?}");
+    let entry_path = forwarded[12].clone();
+    assert!(!entry_path.is_empty());
     assert_eq!(
-        head,
-        vec![
-            "--target",
-            "beta",
-            "publish",
-            "--id",
-            "ai-draw",
-            "--version",
-            "0.1.9",
-            "--asset"
-        ]
+        forwarded,
+        expected_publish_args(&PublishArgsSpec {
+            release_repo: "acme-org/ai-draw-custom",
+            asset: &store_zip,
+            entry: &entry_path,
+            index_repo: "acme-org/beta-index",
+            index_branch: "beta",
+            index_file: "channels/beta.json",
+            force: false,
+            dry_run: true,
+        })
     );
-    assert_eq!(forwarded[8], text(&store_zip));
-    assert_eq!(forwarded[9], "--entry");
-    assert!(!forwarded[10].is_empty());
-    let tail: Vec<&str> = forwarded[11..].iter().map(String::as_str).collect();
-    assert_eq!(tail, vec!["--dry-run", "--json"]);
-    assert!(!forwarded.iter().any(|argument| argument == "--force"));
 
     let entry: Value = serde_json::from_str(&fs::read_to_string(&entry_snapshot).unwrap()).unwrap();
     assert_eq!(entry["type"], json!("desktop-app"));
@@ -1331,13 +1445,83 @@ fn publish_without_zip_uses_latest_external_artifact_and_forwards_force() {
     assert_success(&output);
 
     let forwarded = read_lines(&release_args);
-    assert_eq!(forwarded[0], "--target");
-    assert_eq!(forwarded[1], "fast-window");
-    assert_eq!(forwarded[7], "--asset");
-    assert_eq!(forwarded[8], text(&dist_zip));
-    let tail: Vec<&str> = forwarded[11..].iter().map(String::as_str).collect();
-    assert_eq!(tail, vec!["--force", "--json"]);
-    assert!(!forwarded.iter().any(|argument| argument == "--dry-run"));
+    assert_eq!(forwarded.len(), 36, "{forwarded:?}");
+    let entry_path = forwarded[12].clone();
+    assert_eq!(
+        forwarded,
+        expected_publish_args(&PublishArgsSpec {
+            release_repo: "noelle-silva/ai-draw",
+            asset: &dist_zip,
+            entry: &entry_path,
+            index_repo: "noelle-silva/fast-window-plugins-download",
+            index_branch: "main",
+            index_file: "catalog.json",
+            force: true,
+            dry_run: false,
+        })
+    );
+}
+
+#[test]
+fn publish_fails_fast_when_git_origin_is_not_github_and_release_repo_omitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = create_app_fixture(dir.path());
+    let store_zip = build_store_zip(&fixture, &dir.path().join("store"));
+    let (release_shim, release_args, _entry_snapshot) = write_release_shim(dir.path(), 0);
+    let config = write_config(&dir.path().join("cfg"), Some(&release_shim), None);
+
+    let set_remote = Command::new("git")
+        .arg("-C")
+        .arg(&fixture.app_dir)
+        .args([
+            "remote",
+            "set-url",
+            "origin",
+            "https://gitlab.com/noelle-silva/ai-draw.git",
+        ])
+        .output()
+        .unwrap();
+    assert!(set_remote.status.success());
+
+    let failed = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app-dir",
+            &text(&fixture.app_dir),
+            "--zip",
+            &text(&store_zip),
+            "--dry-run",
+        ],
+    );
+    assert_exit_code(&failed, 1);
+    let stderr = stderr_text(&failed);
+    assert!(stderr.contains("不是有效的 GitHub 仓库"), "{stderr}");
+    assert!(stderr.contains("--release-repo"), "{stderr}");
+    assert!(
+        !release_args.exists(),
+        "origin 解析失败时不得调用 eucli-release"
+    );
+
+    // Explicitly passing --release-repo succeeds even when git origin is non-GitHub.
+    let overridden = run_cli(
+        &config,
+        &[
+            "publish",
+            "--app-dir",
+            &text(&fixture.app_dir),
+            "--zip",
+            &text(&store_zip),
+            "--release-repo",
+            "noelle-silva/ai-draw-override",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_success(&overridden);
+    let forwarded = read_lines(&release_args);
+    assert_eq!(forwarded[1], "--release-repo");
+    assert_eq!(forwarded[2], "noelle-silva/ai-draw-override");
 }
 
 #[test]
@@ -1395,11 +1579,20 @@ fn publish_with_build_runs_eucli_run_packs_verifies_and_publishes() {
     let sha256 = sha256_file_hex(&dist_zip).unwrap();
 
     let forwarded = read_lines(&release_args);
-    assert_eq!(forwarded[7], "--asset");
-    assert_eq!(forwarded[8], text(&dist_zip));
-    let tail: Vec<&str> = forwarded[11..].iter().map(String::as_str).collect();
-    assert_eq!(tail, vec!["--dry-run", "--json"]);
-    assert!(!forwarded.iter().any(|argument| argument == "--force"));
+    let entry_path = forwarded[12].clone();
+    assert_eq!(
+        forwarded,
+        expected_publish_args(&PublishArgsSpec {
+            release_repo: "noelle-silva/ai-draw",
+            asset: &dist_zip,
+            entry: &entry_path,
+            index_repo: "noelle-silva/fast-window-plugins-download",
+            index_branch: "main",
+            index_file: "catalog.json",
+            force: false,
+            dry_run: true,
+        })
+    );
 
     // The published package is the store package built from the build output,
     // not the raw ZIP the action produced.
@@ -1648,10 +1841,20 @@ fn publish_build_respects_explicit_out_dir() {
     assert!(!fixture.app_dir.join("dist").exists());
 
     let forwarded = read_lines(&release_args);
-    assert_eq!(forwarded[7], "--asset");
-    assert_eq!(forwarded[8], text(&expected_asset));
-    let tail: Vec<&str> = forwarded[11..].iter().map(String::as_str).collect();
-    assert_eq!(tail, vec!["--dry-run", "--json"]);
+    let entry_path = forwarded[12].clone();
+    assert_eq!(
+        forwarded,
+        expected_publish_args(&PublishArgsSpec {
+            release_repo: "noelle-silva/ai-draw",
+            asset: &expected_asset,
+            entry: &entry_path,
+            index_repo: "noelle-silva/fast-window-plugins-download",
+            index_branch: "main",
+            index_file: "catalog.json",
+            force: false,
+            dry_run: true,
+        })
+    );
 
     let conflicted = run_cli(
         &config,
@@ -1729,7 +1932,7 @@ fn publish_build_runs_cleanup_action_after_success_with_branch_arg() {
         release_index < cleanup_index,
         "收尾动作必须在发布之后：{timeline:?}"
     );
-    assert_eq!(read_lines(&release_args)[2], "publish");
+    assert_eq!(read_lines(&release_args)[0], "publish");
 }
 
 #[test]
@@ -1777,7 +1980,7 @@ fn publish_build_runs_cleanup_action_even_when_release_fails() {
         ])),
         "{calls:?}"
     );
-    assert_eq!(read_lines(&release_args)[2], "publish");
+    assert_eq!(read_lines(&release_args)[0], "publish");
 }
 
 #[test]
@@ -1943,9 +2146,23 @@ fn unpublish_resolves_manifest_id_and_forwards_flags() {
         Some(&run_shim),
     );
     let expected = strings(&[
-        "--target",
-        "fast-window",
         "unpublish",
+        "--index-repo",
+        "noelle-silva/fast-window-plugins-download",
+        "--index-branch",
+        "main",
+        "--index-mode",
+        "aggregate-array",
+        "--index-file",
+        "catalog.json",
+        "--array-field",
+        "apps",
+        "--id-field",
+        "id",
+        "--version-field",
+        "version",
+        "--timestamp-field",
+        "generatedAt",
         "--id",
         "ai-draw",
         "--dry-run",
@@ -1970,6 +2187,49 @@ fn unpublish_resolves_manifest_id_and_forwards_flags() {
     assert_success(&by_id);
     assert_eq!(read_lines(&release_args), expected);
     assert!(!run_log.exists(), "直接指定 --id 时不应调用 eucli-run");
+
+    fs::remove_file(&release_args).unwrap();
+    let overridden = run_cli(
+        &config,
+        &[
+            "--index-repo",
+            "acme-org/beta-index",
+            "--index-branch",
+            "beta",
+            "--index-file",
+            "channels/beta.json",
+            "unpublish",
+            "--id",
+            "ai-draw",
+            "--json",
+        ],
+    );
+    assert_success(&overridden);
+    assert_eq!(
+        read_lines(&release_args),
+        strings(&[
+            "unpublish",
+            "--index-repo",
+            "acme-org/beta-index",
+            "--index-branch",
+            "beta",
+            "--index-mode",
+            "aggregate-array",
+            "--index-file",
+            "channels/beta.json",
+            "--array-field",
+            "apps",
+            "--id-field",
+            "id",
+            "--version-field",
+            "version",
+            "--timestamp-field",
+            "generatedAt",
+            "--id",
+            "ai-draw",
+            "--json",
+        ])
+    );
 
     fs::remove_file(&release_args).unwrap();
     let invalid = run_cli(&config, &["unpublish", "--id", "bad/id", "--json"]);

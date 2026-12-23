@@ -8,14 +8,30 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::common;
 use crate::error::{FwReleaseError, Result};
+
+/// Default channel index repository (`owner/repo`).
+pub const DEFAULT_INDEX_REPO: &str = "noelle-silva/fast-window-plugins-download";
+
+/// Default channel index branch.
+pub const DEFAULT_INDEX_BRANCH: &str = "main";
+
+/// Default aggregate catalog file path inside the index repository.
+pub const DEFAULT_INDEX_FILE: &str = "catalog.json";
 
 /// Portable configuration shared by every subcommand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FwConfig {
-    /// Default release target passed to `eucli-release`.
-    #[serde(default = "default_target")]
-    pub default_target: String,
+    /// Default GitHub index repository (`owner/repo`) passed to `eucli-release`.
+    #[serde(default = "default_index_repo")]
+    pub index_repo: String,
+    /// Default branch in the channel index repository.
+    #[serde(default = "default_index_branch")]
+    pub index_branch: String,
+    /// Default relative path to the aggregate catalog JSON file in the index repository.
+    #[serde(default = "default_index_file")]
+    pub index_file: String,
     /// Optional explicit `eucli-release` executable path or name.
     #[serde(default)]
     pub eucli_release_bin: Option<String>,
@@ -31,7 +47,9 @@ pub struct FwConfig {
 impl Default for FwConfig {
     fn default() -> Self {
         Self {
-            default_target: default_target(),
+            index_repo: default_index_repo(),
+            index_branch: default_index_branch(),
+            index_file: default_index_file(),
             eucli_release_bin: None,
             eucli_run_bin: None,
             store_out_dir: None,
@@ -39,8 +57,16 @@ impl Default for FwConfig {
     }
 }
 
-fn default_target() -> String {
-    "fast-window".to_string()
+fn default_index_repo() -> String {
+    DEFAULT_INDEX_REPO.to_string()
+}
+
+fn default_index_branch() -> String {
+    DEFAULT_INDEX_BRANCH.to_string()
+}
+
+fn default_index_file() -> String {
+    DEFAULT_INDEX_FILE.to_string()
 }
 
 /// Resolve the config file path: explicit flag first, otherwise next to the exe.
@@ -84,12 +110,39 @@ pub fn save_config(path: &Path, config: &FwConfig) -> Result<()> {
         .map_err(|error| FwReleaseError::io(format!("写入配置文件失败：{}", path.display()), error))
 }
 
-fn validate(config: &FwConfig) -> Result<()> {
-    if config.default_target.trim().is_empty() {
+/// Validate channel index repository, branch and relative catalog file path.
+pub fn validate_index_settings(
+    index_repo: &str,
+    index_branch: &str,
+    index_file: &str,
+) -> Result<(String, String, String)> {
+    let trimmed_repo = index_repo.trim();
+    let repo = common::parse_owner_repo_strict(trimmed_repo).ok_or_else(|| {
+        FwReleaseError::Config(format!(
+            "配置项 index_repo 必须是有效的 owner/repo 格式：{index_repo}"
+        ))
+    })?;
+    if trimmed_repo != index_repo {
+        return Err(FwReleaseError::Config(format!(
+            "配置项 index_repo 不能包含首尾空白：{index_repo:?}"
+        )));
+    }
+
+    let trimmed_branch = index_branch.trim();
+    if trimmed_branch.is_empty() {
         return Err(FwReleaseError::Config(
-            "配置项 default_target 不能为空".to_string(),
+            "配置项 index_branch 不能为空".to_string(),
         ));
     }
+
+    let normalized_file = common::normalize_relative_path(index_file, "配置项 index_file")
+        .map_err(|error| FwReleaseError::Config(error.to_string()))?;
+
+    Ok((repo, trimmed_branch.to_string(), normalized_file))
+}
+
+fn validate(config: &FwConfig) -> Result<()> {
+    validate_index_settings(&config.index_repo, &config.index_branch, &config.index_file)?;
     Ok(())
 }
 
@@ -135,7 +188,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = load_config(&dir.path().join("config.toml")).unwrap();
         assert_eq!(config, FwConfig::default());
-        assert_eq!(config.default_target, "fast-window");
+        assert_eq!(config.index_repo, DEFAULT_INDEX_REPO);
+        assert_eq!(config.index_branch, DEFAULT_INDEX_BRANCH);
+        assert_eq!(config.index_file, DEFAULT_INDEX_FILE);
         assert!(config.eucli_release_bin.is_none());
         assert!(config.eucli_run_bin.is_none());
         assert!(config.store_out_dir.is_none());
@@ -146,7 +201,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("config.toml");
         let config = FwConfig {
-            default_target: "staging".to_string(),
+            index_repo: "acme-org/store-index".to_string(),
+            index_branch: "staging".to_string(),
+            index_file: "channels/beta/catalog.json".to_string(),
             eucli_release_bin: Some("C:/tools/eucli-release.cmd".to_string()),
             eucli_run_bin: Some("eucli-run".to_string()),
             store_out_dir: Some("store-packages".to_string()),
@@ -205,22 +262,89 @@ mod tests {
     }
 
     #[test]
-    fn empty_default_target_is_rejected() {
+    fn invalid_index_repo_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for bad_repo in [
+            "",
+            "   ",
+            "fast-window",
+            "https://github.com/noelle-silva/fast-window-plugins-download",
+            "owner/repo/extra",
+            "owner/repo.git",
+        ] {
+            let config = FwConfig {
+                index_repo: bad_repo.to_string(),
+                ..FwConfig::default()
+            };
+            let save_error = save_config(&path, &config).unwrap_err();
+            assert!(matches!(save_error, FwReleaseError::Config(_)));
+            assert!(
+                save_error.to_string().contains("index_repo"),
+                "{save_error}"
+            );
+            assert!(!path.exists());
+        }
+
+        fs::write(&path, "index_repo = \"bad-repo\"\n").unwrap();
+        let load_error = load_config(&path).unwrap_err();
+        assert!(matches!(load_error, FwReleaseError::Config(_)));
+        assert!(
+            load_error.to_string().contains("index_repo"),
+            "{load_error}"
+        );
+    }
+
+    #[test]
+    fn empty_index_branch_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let config = FwConfig {
-            default_target: "   ".to_string(),
+            index_branch: "   ".to_string(),
             ..FwConfig::default()
         };
-
         let save_error = save_config(&path, &config).unwrap_err();
         assert!(matches!(save_error, FwReleaseError::Config(_)));
-        assert!(save_error.to_string().contains("default_target"));
+        assert!(save_error.to_string().contains("index_branch"));
         assert!(!path.exists());
 
-        fs::write(&path, "default_target = \"  \"\n").unwrap();
+        fs::write(&path, "index_branch = \"  \"\n").unwrap();
         let load_error = load_config(&path).unwrap_err();
         assert!(matches!(load_error, FwReleaseError::Config(_)));
-        assert!(load_error.to_string().contains("default_target"));
+        assert!(load_error.to_string().contains("index_branch"));
+    }
+
+    #[test]
+    fn unsafe_index_file_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for bad_file in [
+            "",
+            "   ",
+            "/catalog.json",
+            "C:/catalog.json",
+            "../catalog.json",
+            "a//b.json",
+        ] {
+            let config = FwConfig {
+                index_file: bad_file.to_string(),
+                ..FwConfig::default()
+            };
+            let save_error = save_config(&path, &config).unwrap_err();
+            assert!(matches!(save_error, FwReleaseError::Config(_)));
+            assert!(
+                save_error.to_string().contains("index_file"),
+                "{save_error}"
+            );
+            assert!(!path.exists());
+        }
+
+        fs::write(&path, "index_file = \"../catalog.json\"\n").unwrap();
+        let load_error = load_config(&path).unwrap_err();
+        assert!(matches!(load_error, FwReleaseError::Config(_)));
+        assert!(
+            load_error.to_string().contains("index_file"),
+            "{load_error}"
+        );
     }
 }

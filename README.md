@@ -9,8 +9,8 @@ FastWindow 应用商店专用发布协议工具。它持有 **全部** FastWindo
 | 工具 | 职责 |
 | --- | --- |
 | `eucli-run` | 与业务无关的应用注册表与动作调度：登记应用目录、解析应用路径、`list --json` 列出登记。 |
-| `eucli-release` | 与业务无关的发布事务引擎：上传 GitHub Release 资产、按模板渲染条目并写回目录索引仓库、下架删除。 |
-| `fw-release-protocol` | FastWindow 领域层：打包、离线校验、依赖体检、构造商店目录条目，然后调用上面两个工具完成实际事务。 |
+| `eucli-release` | 与业务无关、完全无状态的发布事务引擎：把成品上传到应用自己的源仓库 GitHub Release，按命令行声明的协议参数更新渠道索引仓库或下架条目。 |
+| `fw-release-protocol` | FastWindow 领域层：打包、离线校验、依赖体检、解析应用源仓库、构造商店目录条目，然后把完整协议参数传给无状态 `eucli-release` 完成发布事务。 |
 
 应用侧只负责构建、装配、打原始 ZIP；**不持有发布逻辑与凭据**。
 
@@ -24,7 +24,10 @@ FastWindow 应用商店专用发布协议工具。它持有 **全部** FastWindo
 2. `<可执行文件所在目录>/config.toml`
 
 ```toml
-default_target = "fast-window"
+# 渠道索引默认值（FastWindow 官方商店目录）
+index_repo = "noelle-silva/fast-window-plugins-download"
+index_branch = "main"
+index_file = "catalog.json"
 # 可选；省略时按 PATH 解析（Windows 上依次探测 .exe / .cmd / .bat 垫片）
 eucli_release_bin = "eucli-release"
 eucli_run_bin = "eucli-run"
@@ -44,20 +47,22 @@ store_out_dir = "store-packages"
 | 选项 | 含义 |
 | --- | --- |
 | `--config <PATH>` | 显式配置路径 |
-| `--target <NAME>` | 覆盖配置里的 `default_target` |
-| `--eucli-release-config <PATH>` | 透传给 `eucli-release --config` |
+| `--index-repo <OWNER/REPO>` | 覆盖配置里的 `index_repo`（在 `config set` 中用于写入配置） |
+| `--index-branch <BRANCH>` | 覆盖配置里的 `index_branch`（在 `config set` 中用于写入配置） |
+| `--index-file <PATH>` | 覆盖配置里的 `index_file`（在 `config set` 中用于写入配置） |
 | `--eucli-run-registry <PATH>` | 透传给 `eucli-run --registry` |
 
 ### `config show [--json]` / `config set`
 
 ```text
 fw-release-protocol config show [--json]
-fw-release-protocol config set [--default-target <T>] \
+fw-release-protocol config set [--index-repo <OWNER/REPO>] \
+    [--index-branch <BRANCH>] [--index-file <PATH>] \
     [--eucli-release-bin <P>] [--eucli-run-bin <P>] \
     [--store-out-dir <DIR>]
 ```
 
-`config set` 把改动写回配置文件（父目录自动创建）；可选 bin 与 `--store-out-dir` 传入空字符串即清除覆盖。`config show` 打印生效值（`--json` 时附带 `configPath`，JSON 中同样包含 `store_out_dir`）。
+`config set` 把改动写回配置文件（父目录自动创建，校验 `index_repo` 为合法 `owner/repo`、`index_branch` 非空、`index_file` 为安全相对路径）；可选 bin 与 `--store-out-dir` 传入空字符串即清除覆盖。`config show` 打印生效值（`--json` 时附带 `configPath`）。
 
 ### `pack`
 
@@ -91,6 +96,7 @@ fw-release-protocol verify (--app-dir <DIR> | --app <ID>) \
 
 ```text
 fw-release-protocol publish (--app-dir <DIR> | --app <ID>) [--zip <ZIP>] \
+    [--release-repo <OWNER/REPO>] \
     [--build [--build-action <ACTION>] [--cleanup-action <ACTION>] [--out-dir <DIR>]] \
     [--force] [--dry-run] [--json]
 ```
@@ -98,21 +104,23 @@ fw-release-protocol publish (--app-dir <DIR> | --app <ID>) [--zip <ZIP>] \
 | 选项 | 含义 |
 | --- | --- |
 | `--zip <ZIP>` | 显式指定待发布商店包；省略时取外部商店包产出目录最新成品。与 `--build`、`--out-dir`、`--cleanup-action` 互斥。 |
+| `--release-repo <OWNER/REPO>` | 显式指定承载 GitHub Release 资产的源仓库；省略时自动通过 `git -C <app_dir> remote get-url origin` 解析 GitHub 仓库（支持 `owner/repo`、`https://github.com/owner/repo(.git)`、`git@github.com:owner/repo(.git)`、`ssh://git@github.com/owner/repo(.git)`，非 GitHub 远程直接快速失败）。 |
 | `--build` | 发布前先调用 `eucli-run run <ID> <ACTION> --json` 在已登记的主仓库目录执行打包动作，拿到原始 ZIP 后自动 `pack` 成商店包再走后续流程。**仅允许配合 `--app <ID>` 使用，禁止与 `--app-dir` 混用**（避免读分支清单却编主分支代码）。 |
 | `--build-action <ACTION>` | 配合 `--build` 使用的 `eucli-run` 动作名，默认 `package`。 |
 | `--cleanup-action <ACTION>` | 配合 `--build` 在发布流程结束后调用的 `eucli-run` 收尾钩子，默认 `package-cleanup`；本工具自身不会开 CF 分支，应用未声明该动作则静默跳过，传空字符串禁用。 |
 | `--out-dir <DIR>` | 配合 `--build` 指定商店包产出目录；省略时落到外部默认产出目录。与 `--zip` 互斥。 |
 | `--force` / `--dry-run` | 覆盖已存在发布 / 只预演不写远程。 |
 
-发布流程**先本地、后远程**：
+发布流程**先本地、后远程**（去中心化源仓库发布 + 渠道索引更新）：
 
 1. 解析应用目录（`--app` 走 `eucli-run path`）。
 2. 读协议目录清单、版本（`versionSource`）与图标。
 3. 定位成品：`--zip` 直接使用；`--build` 则先执行打包动作（商店包写入 `--out-dir` 或外部默认产出目录）；否则取外部产出目录最新。
 4. **先执行离线 `verify_store_package`**；失败即中止，绝不调用 `eucli-release`。
-5. 构造 FastWindow v2 目录条目（保留 `{{downloadUrl}}` / `{{sha256}}` / `{{sizeBytes}}` 占位符）写入临时文件。
-6. 调用 `eucli-release publish --target <T> --id <ID> --version <V> --asset <ZIP> --entry <JSON> [--force] [--dry-run] --json`。
-7. 输出远程返回的 JSON（`--json`）或人类可读摘要。
+5. 解析目标 GitHub Release 源仓库（`--release-repo` 或 `git remote get-url origin`）。
+6. 构造 FastWindow v2 目录条目（保留 `{{downloadUrl}}` / `{{sha256}}` / `{{sizeBytes}}` 占位符）写入临时文件。
+7. 调用无状态 `eucli-release publish --release-repo <OWNER/REPO> --tag-template v{id}-{version} --id <ID> --version <V> --asset <ZIP> --entry <JSON> --index-repo <INDEX_REPO> --index-branch <INDEX_BRANCH> --index-mode aggregate-array --index-file <INDEX_FILE> --array-field apps --id-field id --version-field version --sort-by name --timestamp-field generatedAt --require-existing-index --history-field versions [--force] [--dry-run] --json`。
+8. 输出远程返回的 JSON（`--json`）或人类可读摘要。
 
 `--build` 一条龙（构建日志实时透传到 stderr）：
 
@@ -177,7 +185,7 @@ fw-release-protocol unpublish (--id <ID> | --app-dir <DIR> | --app <ID>) \
     [--dry-run] [--json]
 ```
 
-`--id` 直接使用（校验 `^[A-Za-z0-9_-]+$`）；`--app-dir` / `--app` 则读取清单取得 `manifest.id`。随后调用 `eucli-release unpublish --target <T> --id <ID> [--dry-run] --json`。
+`--id` 直接使用（校验 `^[A-Za-z0-9_-]+$`）；`--app-dir` / `--app` 则读取清单取得 `manifest.id`。随后调用无状态 `eucli-release unpublish --index-repo <INDEX_REPO> --index-branch <INDEX_BRANCH> --index-mode aggregate-array --index-file <INDEX_FILE> --array-field apps --id-field id --version-field version --timestamp-field generatedAt --id <ID> [--dry-run] --json`。
 
 ### `check-deps`
 
@@ -241,7 +249,7 @@ src/
 ├── lib.rs        模块导出
 ├── cli.rs        参数解析、子命令编排与输出
 ├── error.rs      统一错误类型
-├── common.rs     id / 严格 semver / 相对路径 / 图标 / 摘要 / 时间 / PATH 探测
+├── common.rs     id / 严格 semver / 相对路径 / GitHub 源仓库解析 / 图标 / 摘要 / 时间 / PATH 探测
 ├── manifest.rs   fw-app.json 严格白名单校验
 ├── deps.rs       Tauri 前端包 ↔ Rust crate 次版本一致性
 ├── catalog.rs    FastWindow v2 商店目录形状与条目模板
